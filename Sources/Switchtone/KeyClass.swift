@@ -93,39 +93,68 @@ enum ModifierBits {
     }
 }
 
-/// Where each key sits on a MacBook ANSI keyboard, in key units: the column is
-/// the key's centre from the left edge, the row counts from the function row
-/// (0) to the space row (5). Keys of external keyboards that a MacBook lacks
-/// (keypad, navigation block) sit to the right of the main block.
+/// Where each key sits on a MacBook ANSI keyboard, in key units: the column is the key's centre from the
+/// left edge, the row counts from the function row (0) to the space row (5). Keys of external keyboards that
+/// a MacBook lacks (keypad, navigation block) sit to the right of the main block. The drawn keyboard and the
+/// 3D scene read the same table, so a key is seen where it is heard.
 enum KeyLayout {
     struct Spot: Equatable, Sendable {
         var column: Double
         var row: Double
     }
 
+    /// One key of the main block as it is drawn: its left edge, width and height in key units.
+    struct Cap: Equatable, Sendable {
+        var code: Int64
+        var x: Double
+        var width: Double
+        var row: Double
+        var height = 1.0
+    }
+
     /// Width of the main block in key units; its centre is the keyboard's centre.
     static let width = 14.5
     static let center = Spot(column: width / 2, row: 2.5)
+    /// The Touch ID key makes no sound.
+    static let touchID: Int64 = -1
+
+    static let caps: [Cap] = {
+        var caps: [Cap] = []
+        func row(_ row: Double, _ keys: [(Int64, Double)]) {
+            var x = 0.0
+            for (code, width) in keys {
+                caps.append(Cap(code: code, x: x, width: width, row: row))
+                x += width
+            }
+        }
+        func plain(_ codes: [Int64]) -> [(Int64, Double)] { codes.map { ($0, 1) } }
+        row(0, [(53, 1.5)] + plain(functionKeys) + [(touchID, 1)])
+        row(1, plain([50, 18, 19, 20, 21, 23, 22, 26, 28, 25, 29, 27, 24]) + [(51, 1.5)])
+        row(2, [(48, 1.5)] + plain([12, 13, 14, 15, 17, 16, 32, 34, 31, 35, 33, 30, 42]))
+        row(3, [(57, 1.75)] + plain([0, 1, 2, 3, 5, 4, 38, 40, 37, 41, 39]) + [(36, 1.75)])
+        row(4, [(56, 2.25)] + plain([6, 7, 8, 9, 11, 45, 46, 43, 47, 44]) + [(60, 2.25)])
+        row(5, [(63, 1), (59, 1), (58, 1), (55, 1.25), (49, 5), (54, 1.25), (61, 1)])
+        // The arrows are half a key tall, along the bottom.
+        caps.append(Cap(code: 123, x: 11.5, width: 1, row: 5.25, height: 0.5))
+        caps.append(Cap(code: 126, x: 12.5, width: 1, row: 4.75, height: 0.5))
+        caps.append(Cap(code: 125, x: 12.5, width: 1, row: 5.25, height: 0.5))
+        caps.append(Cap(code: 124, x: 13.5, width: 1, row: 5.25, height: 0.5))
+        return caps
+    }()
+
+    /// F1 to F12.
+    static let functionKeys: [Int64] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111]
 
     private static let spots: [Int64: Spot] = {
         var map: [Int64: Spot] = [:]
+        for cap in caps where cap.code != touchID { map[cap.code] = Spot(column: cap.x + cap.width / 2, row: cap.row) }
         func row(_ r: Double, _ keys: [(Int64, Double)]) { for (code, column) in keys { map[code] = Spot(column: column, row: r) } }
-        // Function row: Esc, then F1 to F12.
-        let fKeys: [Int64] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111]
-        row(0, [(53, 0.75)] + fKeys.enumerated().map { ($0.element, 1.5 + 1.03 * (Double($0.offset) + 0.5)) })
-        row(1, [(50, 0.5), (18, 1.5), (19, 2.5), (20, 3.5), (21, 4.5), (23, 5.5), (22, 6.5), (26, 7.5),
-                (28, 8.5), (25, 9.5), (29, 10.5), (27, 11.5), (24, 12.5), (51, 13.75)])
-        row(2, [(48, 0.75), (12, 2), (13, 3), (14, 4), (15, 5), (17, 6), (16, 7), (32, 8), (34, 9),
-                (31, 10), (35, 11), (33, 12), (30, 13), (42, 14)])
-        row(3, [(57, 0.875), (0, 2.25), (1, 3.25), (2, 4.25), (3, 5.25), (5, 6.25), (4, 7.25), (38, 8.25),
-                (40, 9.25), (37, 10.25), (41, 11.25), (39, 12.25), (36, 13.625)])
-        row(4, [(56, 1.125), (6, 2.75), (7, 3.75), (8, 4.75), (9, 5.75), (11, 6.75), (45, 7.75), (46, 8.75),
-                (43, 9.75), (47, 10.75), (44, 11.75), (60, 13.375)])
-        row(5, [(63, 0.5), (59, 1.5), (58, 2.5), (55, 3.625), (49, 6.75), (54, 9.875), (61, 11), (62, 11),
-                (123, 12), (124, 14)])
-        map[126] = Spot(column: 13, row: 4.75)   // up arrow, half height
-        map[125] = Spot(column: 13, row: 5.25)   // down arrow
-        // External keyboards: navigation block and keypad to the right.
+        // The keys other layouts add: beside 1 and beside the space bar.
+        row(1, [(10, 0.5), (93, 12.5)])
+        row(4, [(94, 12)])
+        row(5, [(102, 4), (104, 9.5), (62, 11)])
+        // External keyboards: F13 to F20, the navigation block and the keypad, to the right.
+        row(0, [(105, 15.5), (107, 16.5), (113, 17.5), (106, 19), (64, 20), (79, 21), (80, 22), (90, 23)])
         row(1, [(114, 15.5), (115, 16.5), (116, 17.5), (71, 19), (81, 20), (75, 21), (67, 22)])
         row(2, [(117, 15.5), (119, 16.5), (121, 17.5), (89, 19), (91, 20), (92, 21), (78, 22)])
         row(3, [(86, 19), (87, 20), (88, 21), (69, 22)])
@@ -134,9 +163,39 @@ enum KeyLayout {
         return map
     }()
 
-    static func spot(forKeyCode code: Int64) -> Spot {
-        spots[code] ?? center
+    static func spot(forKeyCode code: Int64) -> Spot { spots[code] ?? center }
+
+    /// The top row sends other key codes while it controls the Mac (Mission Control, Spotlight, Dictation, Do
+    /// Not Disturb). Each becomes the F key printed on the same cap, so it sounds from there. Nil for the
+    /// extra event the Globe key sends after its own press and release: that is not a second key.
+    static func physical(_ code: Int64) -> Int64? {
+        switch code {
+        case 145: 122                // brightness down
+        case 144: 120                // brightness up
+        case 160: 99                 // Mission Control
+        case 130, 131, 177: 118      // Dashboard, Launchpad, Spotlight
+        case 176: 96                 // Dictation
+        case 178: 97                 // Do Not Disturb
+        case 179: nil
+        default: code
+        }
     }
 
-    static var knownKeyCodes: [Int64] { Array(spots.keys) }
+    /// The F key that carries a media key (`NX_KEYTYPE_*` in ev_keymap.h). Nil for one that is no key of its
+    /// own, such as Caps Lock, which arrives as a modifier too.
+    static func physical(mediaKey type: Int64) -> Int64? {
+        switch type {
+        case 3: 122                  // brightness down
+        case 2: 120                  // brightness up
+        case 22: 96                  // keyboard light down
+        case 21: 97                  // keyboard light up
+        case 18, 20: 98              // previous, rewind
+        case 16: 100                 // play
+        case 17, 19: 101             // next, fast forward
+        case 7: 109                  // mute
+        case 1: 103                  // volume down
+        case 0: 111                  // volume up
+        default: nil
+        }
+    }
 }

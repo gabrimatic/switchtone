@@ -2,69 +2,50 @@ import AppKit
 import Carbon.HIToolbox
 import Darwin
 import WidgetKit
-import ServiceManagement
 import os
 
-/// Owns the settings, the sound engine and the key listener, and turns panel,
-/// shortcut, intent and system events into state changes.
+/// Owns the settings, the sound engine and the key listener, and turns what happens in the panel, the
+/// windows, the shortcut, the actions and the system into state.
 @MainActor
 final class AppController {
     /// The running app's controller, for App Intents (they run in this process).
     static var shared: AppController?
 
     let model = AppModel()
-    let settings: Settings
-    private let sound: SoundEngine
+    let settings = Settings()
+    private let sound = SoundEngine()
     /// Where the Sounds folder lives (the app bundle).
-    private let resources: URL?
+    private let resources = Bundle.main.resourceURL
     private var listener: KeyListener!
+    private var hearing: HearingCheck!
+    private lazy var microphone = MicrophoneWatch { [weak self] on in self?.microphoneChanged(on) }
+    private lazy var shortcut = Shortcut { [weak self] in self?.toggleFromAfar() }
     /// The trackpad tick, once the capability check has found an actuator. Read by the tap thread.
     private let tick = TickHolder()
-    private let log = Logger(subsystem: "info.gabrimatic.switchtone", category: "app")
-    private var permissionTimer: Timer?
-    private var silentTapTimer: Timer?
-    private var grantedResetTask: Task<Void, Never>?
+    private let log = AppFacts.log("app")
     private var previewTask: Task<Void, Never>?
-    /// Preview banks, decoded off the main thread and kept while the panel is open.
+    /// Preview banks, decoded off the main thread and kept while the panel or a window is open.
     private var previewLoads: [Profile: Task<SoundBank?, Never>] = [:]
     /// Bumped by every profile choice; a decode that finishes after a newer choice is dropped.
     private var loadGeneration = 0
-    private var wakeObserver: NSObjectProtocol?
-    private var returnObservers: [NSObjectProtocol] = []
-    private var activationObserver: NSObjectProtocol?
+    /// Plays the new profile once it has loaded.
+    private var auditionNext = false
+    private var observers: [NSObjectProtocol] = []
     /// Watches the settings keys for writes from outside the app (`defaults write`, scripts).
     private var settingsObserver: DefaultsObserver?
-    private var permissionInterval: TimeInterval = 0
-    /// A grant check is in flight (they take about 10 ms, so they run off the main thread).
-    private var probingGrant = false
-    /// A silent tap that a relaunch did not cure: the grant belongs to another copy.
-    private var silentAfterRelaunch = false
-    /// Set when System Settings comes to the front while the grant is stale.
-    private var visitedSettings = false
-    private var loggedSecureInput = false
-    /// How the panel reads the login item's status when it opens.
-    var loginProbe: (@Sendable () -> SMAppService.Status)? = { LoginItem.status }
-    /// Called when the status icon should redraw.
+    /// Looks for hidden keys while the panel or a window is open.
+    private var surfaceTimer: Timer?
+    private var openSurfaces: Set<Surface> = []
+
+    /// Called when the menu bar icon should redraw.
     var onStateChange: (() -> Void)?
     /// Called when "Show menu bar icon" changes, from Settings or from outside the app.
     var onMenuBarIconChange: (() -> Void)?
-    /// Asks the app to show the welcome window (after "Show Again").
-    var onShowOnboarding: (() -> Void)?
-    /// Asks the app to show the Settings window (the panel's gear button).
-    var onShowSettings: (() -> Void)?
-    /// While a window is open, the grant is looked at once a second, so its status turns green at once.
-    private var windowTimer: Timer?
+    /// Shows where Input Monitoring is allowed.
+    var onNeedsAccess: (() -> Void)?
 
-    /// Opens Privacy & Security at the Input Monitoring list.
-    static let inputMonitoringURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
-
-    init(settings: Settings = Settings(), sound: SoundEngine = SoundEngine(), resources: URL? = Bundle.main.resourceURL) {
-        self.settings = settings
-        self.resources = resources
-        self.sound = sound
-        model.controller = self
-        let live = settings.live
-        let sound = sound
+    init() {
+        let live = settings.live, sound = sound
         listener = KeyListener(
             gate: { live.gate },
             onStrike: { [tick] strike in
@@ -72,7 +53,6 @@ final class AppController {
                 if strike.down, live.tickEnabled { tick.fire() }
                 sound.play(strike, volume: live.volume)   // the gate already skips a silent volume
             },
-            onShortcut: { [weak self] in Task { @MainActor in self?.toggleEnabled() } },
             // A click inside a typing session means the next key is close: start the output now, so
             // it is ready by then. Free when it already runs (one atomic load); after a quiet spell
             // or in Low Power Mode a click does nothing, the first key restarts the output itself.
@@ -81,10 +61,14 @@ final class AppController {
                 // macOS switched the tap off; give it a moment, then see whether the permission is gone.
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(300))
-                    self?.checkTapHealth()
+                    self?.checkTap()
                 }
             }
         )
+        hearing = HearingCheck(heard: { [listener] in listener?.heard ?? 0 }, onHeard: { [weak self] in
+            guard let self, self.model.hearing == .deaf else { return }
+            self.setHearing(.hears)
+        }, onDeaf: { [weak self] in self?.tapIsDeaf() })
         // The counters are written whenever the output pauses (and on a panel open and at quit), so
         // they can be read live without quitting Switchtone.
         sound.onPaused = { [weak self] reason in
@@ -105,122 +89,115 @@ final class AppController {
     // MARK: Launch
 
     func launch() {
+        Self.shared = self
         model.enabled = settings.enabled
         model.profile = settings.profile
         model.volume = settings.volume
         model.spatial = settings.spatial
         model.headTracking = settings.headTracking
         model.muteSecure = settings.muteSecure
+        model.muteWithMicrophone = settings.muteWithMicrophone
         model.focusMuted = settings.focusMuted
         model.showMenuBarIcon = settings.showMenuBarIcon
         model.trackpadTick = settings.trackpadTick
         prepareTick()
-
-        // A first launch shows the welcome window, whose button asks for Input Monitoring through the
-        // system prompt (so macOS lists Switchtone and the user only flips a switch). Later launches
-        // never pop a dialog; the panel and the menu bar symbol show what is missing.
-        model.onboardingPending = settings.onboardingNeeded
-        model.accessRequested = settings.askedForAccess
-        model.returningInstall = settings.askedForAccess
-        if !settings.loginConfigured {
-            if let error = LoginItem.set(true) { log.error("login item registration failed: \(error, privacy: .public)") }
-            settings.loginConfigured = true
-        }
-        refreshLogin()
-        log.info("login item: \(LoginItem.statusDescription, privacy: .public)")
         publishSharedState()
-        observeSettings()
+        settingsObserver = DefaultsObserver(defaults: settings.store, keys: Settings.watchedKeys) { [weak self] in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.settingsChangedOutside() } }
+        }
 
         loadProfile(settings.profile)
         sound.configure(spatial: settings.spatial, headTracking: settings.headTracking)
-        startListening()
+        accessChanged()
+        shortcut.register()
+        if settings.muteWithMicrophone { microphone.start() }
+        catchUpWithFocus()
 
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil,
-                                                                         queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.checkTapHealth()
-                self?.sound.recoverAfterWake()
-                self?.warmForReturn()
-            }
-        }
-        // Coming back to the Mac (screen wake, unlock, fast user switch): start the
-        // output now, so the first key finds it running instead of waking it.
-        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
-            returnObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.warmForReturn() }
+        watchPresence()
+    }
+
+    // MARK: Someone at the Mac
+
+    /// The display, the lock and the user at the Mac change on their own: a display can wake to a locked
+    /// screen, and another user can be in front of an unlocked one. Keys come only with all three clear.
+    private var asleep = false
+    private var locked = false
+    private var otherUser = false
+    private var isHere: Bool { !asleep && !locked && !otherUser }
+
+    private func watchPresence() {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        asleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+        locked = session?["CGSSessionScreenIsLocked"] as? Bool ?? false
+        otherUser = !(session?[kCGSessionOnConsoleKey as String] as? Bool ?? true)
+
+        let workspace = NSWorkspace.shared.notificationCenter
+        func observe(_ center: NotificationCenter, _ name: Notification.Name, _ run: @escaping @MainActor (AppController) -> Void) {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if let self { run(self) } }
             })
         }
-        // Switching apps is when a grant usually lands (leaving System
-        // Settings), so the permission is re-checked then instead of by a fast poll.
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            let bundleID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-            MainActor.assumeIsolated { self?.applicationActivated(bundleID) }
+        func presence(_ center: NotificationCenter, _ name: Notification.Name, _ state: ReferenceWritableKeyPath<AppController, Bool>, _ value: Bool) {
+            observe(center, name) { me in
+                let was = me.isHere
+                me[keyPath: state] = value
+                if me.isHere != was { me.presenceChanged() }
+            }
         }
+        presence(workspace, NSWorkspace.screensDidSleepNotification, \.asleep, true)
+        presence(workspace, NSWorkspace.screensDidWakeNotification, \.asleep, false)
+        presence(workspace, NSWorkspace.sessionDidResignActiveNotification, \.otherUser, true)
+        presence(workspace, NSWorkspace.sessionDidBecomeActiveNotification, \.otherUser, false)
+        presence(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsLocked"), \.locked, true)
+        presence(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsUnlocked"), \.locked, false)
+        observe(workspace, NSWorkspace.didWakeNotification) { $0.checkTap(); $0.sound.recoverAfterWake() }
+        observe(workspace, NSWorkspace.didActivateApplicationNotification) { if $0.isHere { $0.hearing.look() } }
+    }
+
+    /// Back at the Mac, the output starts now, so the first key finds it running instead of waking it. Away,
+    /// it stops: no key can come.
+    private func presenceChanged() {
+        if isHere { hearing.resume() }
+        runOutput()
+    }
+
+    /// The output runs only while a key could sound.
+    private func runOutput() {
+        if isHere, model.audible { sound.warmUp() } else { sound.stop() }
     }
 
     /// The defaults domain is the settings store (SPEC 6.5), so a write from outside the app, such as
     /// `defaults write` or a script, is adopted live: the panel, the sounds and the tap follow it, and
     /// `defaults read` never disagrees with what the app shows. The app's own writes arrive here too and
     /// change nothing, because the model already holds the value.
-    private func observeSettings() {
-        settingsObserver?.invalidate()
-        settingsObserver = DefaultsObserver(defaults: settings.store, keys: Settings.watchedKeys) { [weak self] in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.settingsChangedOutside() } }
-        }
-    }
-
-    func settingsChangedOutside() {
+    private func settingsChangedOutside() {
         let repaired = settings.repair()
         if !repaired.isEmpty { log.notice("settings: restored \(repaired.sorted().joined(separator: ", "), privacy: .public)") }
         var adopted: [String] = []
-        if settings.enabled != model.enabled {
-            model.enabled = settings.enabled
-            if model.enabled { if model.audible { sound.warmUp() } } else { sound.stop() }
-            publishSharedState()
-            adopted.append("enabled")
+        func adopt<Value: Equatable>(_ name: String, _ value: Value, _ path: ReferenceWritableKeyPath<AppModel, Value>, then run: () -> Void = {}) {
+            guard model[keyPath: path] != value else { return }
+            model[keyPath: path] = value
+            adopted.append(name)
+            run()
         }
-        if settings.focusMuted != model.focusMuted {
-            model.focusMuted = settings.focusMuted
-            if model.focusMuted { sound.stop() } else if model.audible { sound.warmUp() }
-            adopted.append("focusMuted")
-        }
-        if settings.profile != model.profile {
-            model.profile = settings.profile
-            loadProfile(settings.profile)
-            adopted.append("profile")
-        }
-        if settings.volume != model.volume {
-            let wasMuted = model.volumeMuted
-            model.volume = settings.volume
-            if model.volumeMuted != wasMuted {
-                if model.volumeMuted { sound.stop() } else if model.audible { sound.warmUp() }
-            }
-            adopted.append("volume")
-        }
-        if settings.muteSecure != model.muteSecure {
-            model.muteSecure = settings.muteSecure
-            adopted.append("muteWhenTypingPasswords")
-        }
-        let spatialChanged = settings.spatial != model.spatial, headChanged = settings.headTracking != model.headTracking
-        if spatialChanged || headChanged {
-            model.spatial = settings.spatial
-            model.headTracking = settings.headTracking
-            sound.configure(spatial: settings.spatial, headTracking: settings.headTracking)
-            if spatialChanged { adopted.append("spatial") }
-            if headChanged { adopted.append("headTracking") }
-        }
-        if settings.trackpadTick != model.trackpadTick {
-            model.trackpadTick = settings.trackpadTick
-            adopted.append("trackpadTick")
-        }
-        if settings.showMenuBarIcon != model.showMenuBarIcon {
-            model.showMenuBarIcon = settings.showMenuBarIcon
-            log.notice("settings changed outside the app, adopted: showMenuBarIcon")
-            onMenuBarIconChange?()
-        }
+        adopt("enabled", settings.enabled, \.enabled) { publishSharedState() }
+        adopt("focusMuted", settings.focusMuted, \.focusMuted)
+        adopt("volume", settings.volume, \.volume)
+        adopt("muteWhenTypingPasswords", settings.muteSecure, \.muteSecure)
+        adopt("muteWithMicrophone", settings.muteWithMicrophone, \.muteWithMicrophone) { followMicrophone() }
+        adopt("trackpadTick", settings.trackpadTick, \.trackpadTick)
+        adopt("profile", settings.profile, \.profile) { loadProfile(settings.profile) }
+        adopt("spatial", settings.spatial, \.spatial) { sound.configure(spatial: settings.spatial, headTracking: settings.headTracking) }
+        adopt("headTracking", settings.headTracking, \.headTracking) { sound.configure(spatial: settings.spatial, headTracking: settings.headTracking) }
+        adopt("showMenuBarIcon", settings.showMenuBarIcon, \.showMenuBarIcon) { onMenuBarIconChange?() }
         guard !adopted.isEmpty else { return }
         log.notice("settings changed outside the app, adopted: \(adopted.joined(separator: ", "), privacy: .public)")
+        audibilityChanged()
+    }
+
+    /// Anything that decides whether a key would sound has changed: the output runs exactly while it may.
+    private func audibilityChanged() {
+        runOutput()
         onStateChange?()
     }
 
@@ -239,31 +216,8 @@ final class AppController {
         }
     }
 
-    private func warmForReturn() {
-        if model.audible { sound.warmUp() }
-    }
-
-    private func applicationActivated(_ bundleID: String?) {
-        if silentAfterRelaunch {
-            if bundleID == PermissionWatch.settingsBundleID {
-                visitedSettings = true
-            } else if visitedSettings {
-                // Back from System Settings, where the user switched Switchtone off
-                // and on: only a fresh process picks up the new grant.
-                visitedSettings = false
-                log.notice("input monitoring: re-checking with a fresh process after System Settings")
-                relaunch()
-            }
-            return
-        }
-        guard model.permission != .granted else { return }
-        retryListening()
-        if model.permission != .granted { watchForGrant() }
-    }
-
-    /// Decodes the bank on a background task, then swaps it in on the main
-    /// actor. The main thread never waits for the decode, so the selection
-    /// animation in the panel keeps its frames. The latest choice wins.
+    /// Decodes the bank on a background task, then swaps it in on the main actor. The main thread never
+    /// waits for the decode, so the selection's animation keeps its frames. The latest choice wins.
     private func loadProfile(_ profile: Profile) {
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -283,274 +237,119 @@ final class AppController {
         case .success(let bank):
             sound.setBank(bank)
             model.profileProblem = nil
+            if auditionNext { play(profile, after: .zero) }
         case .failure(let error):
             model.profileProblem = error.message
             log.error("profile \(profile.rawValue, privacy: .public) failed to load")
         }
+        auditionNext = false
         onStateChange?()
     }
 
     // MARK: Input Monitoring
 
-    /// macOS hands out a working tap handle even without the permission and
-    /// then silently delivers no key events, so the preflight is the real gate.
-    /// The preflight takes about 10 ms, so it is asked off the main thread and
-    /// the result is applied back here.
-    private func startListening() {
-        Task { @MainActor [weak self] in
-            let allowed = await InputAccess.preflight()
-            self?.applyListening(preflight: allowed)
-        }
-    }
+    private var access: AccessItem? { AccessCenter.shared["inputMonitoring"] }
+    /// At most one restart for a deaf tap in this time; a tap still deaf within it needs the user.
+    private static let restartWindow: TimeInterval = 600
 
-    private func applyListening(preflight allowed: Bool) {
-        if allowed, listener.start() {
-            permissionGranted()
+    /// The permission came or went. The access center watches it; this only follows.
+    func accessChanged() {
+        if access?.isAllowed ?? false {
+            guard !listener.isRunning else { return }
+            // A deaf tap that has just been allowed again: only a fresh process picks that up.
+            if model.hearing == .deaf {
+                settings.silentTapRelaunchAt = .now
+                return Launch.restart()
+            }
+            guard listener.start() else { return tapIsDeaf() }
+            log.notice("input monitoring: allowed, listening")
+            setHearing(.hears)
+            hearing.start()
         } else {
-            model.permission = allowed ? .stale : .missing
-            log.notice("input monitoring: \(self.model.permission == .stale ? "stale" : "missing", privacy: .public); watching for the grant")
-            watchForGrant()
-        }
-        onStateChange?()
-    }
-
-    private func permissionGranted() {
-        let wasWaiting = model.permission != .granted
-        model.permission = .granted
-        model.waitingForGrant = false
-        stopWatchingForGrant()
-        if model.audible { sound.warmUp() }
-        log.notice("input monitoring: granted, listening")
-        if wasWaiting {
-            model.justGranted = true
-            Haptics.perform(.levelChange)
-            grantedResetTask?.cancel()
-            grantedResetTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(4))
-                guard !Task.isCancelled else { return }
-                self?.model.justGranted = false
-            }
-        }
-        // Also at launch: a tap macOS accepts can still be deaf when the grant
-        // in the list belongs to another copy.
-        watchForSilentTap()
-        onStateChange?()
-    }
-
-    /// Checks for the grant: there is no notification for it. Every second
-    /// while System Settings is in front (the user is flipping the switch),
-    /// otherwise when any app activates plus a slow safety check.
-    private func watchForGrant() {
-        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        // With a Switchtone window open its own once-a-second timer reads the grant (see `windowsChanged`).
-        guard windowTimer == nil else { return }
-        let interval = PermissionWatch.interval(frontmost: frontmost)
-        guard permissionTimer == nil || interval != permissionInterval else { return }
-        permissionTimer?.invalidate()
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.retryListening()
-                if self.model.permission != .granted { self.watchForGrant() }
-            }
-        }
-        timer.tolerance = interval * 0.25
-        RunLoop.main.add(timer, forMode: .common)
-        permissionTimer = timer
-        permissionInterval = interval
-    }
-
-    private func stopWatchingForGrant() {
-        permissionTimer?.invalidate()
-        permissionTimer = nil
-        permissionInterval = 0
-    }
-
-    /// Looks for the grant without blocking the main thread; one look at a time.
-    private func retryListening() {
-        // A deaf tap is already running; only a relaunch can tell more.
-        guard !silentAfterRelaunch, !probingGrant else { return }
-        probingGrant = true
-        Task { @MainActor [weak self] in
-            let allowed = await InputAccess.preflight()
-            guard let self else { return }
-            self.probingGrant = false
-            guard !self.silentAfterRelaunch else { return }
-            if allowed, self.listener.start() {
-                self.permissionGranted()
-            } else {
-                let state: AppModel.Permission = allowed ? .stale : .missing
-                if state != self.model.permission { self.model.permission = state; self.onStateChange?() }
-            }
+            hearing.stop()
+            if listener.isRunning { log.notice("input monitoring: gone") }
+            listener.stop()
+            // Asked again after a deaf tap, the state stays until the answer is there.
+            if model.hearing != .deaf { setHearing(.notAllowed) }
         }
     }
 
-    /// Adds Switchtone to the Input Monitoring list (so the user only flips a
-    /// switch) and opens that exact pane.
-    func requestInputMonitoring() {
-        if model.permission == .missing && !model.accessRequested { markAccessRequested(); Self.showAccessPrompt() }
-        if let url = Self.inputMonitoringURL { NSWorkspace.shared.open(url) }
-        model.waitingForGrant = true
-        if model.permission != .granted { watchForGrant() }
+    private func setHearing(_ state: AppModel.Hearing) {
+        guard model.hearing != state else { return }
+        model.hearing = state
+        audibilityChanged()
     }
 
-    /// The "Allow…" button of the welcome window and Settings, and the first need for the permission:
-    /// asks through the system prompt while macOS still shows it. Once it has been used (and denied or
-    /// dismissed) the same button opens the exact Settings pane instead.
-    func requestAccessPrompt() {
-        guard model.permission != .granted else { return }
-        if model.permission == .missing && !model.accessRequested {
-            markAccessRequested()
-            Self.showAccessPrompt()
-            model.waitingForGrant = true
-            watchForGrant()
-        } else {
-            requestInputMonitoring()
+    /// macOS allows Switchtone and still keeps every key from it. A fresh process usually cures that. When
+    /// it does not, the permission belongs to an older copy, and only allowing it again helps.
+    private func tapIsDeaf() {
+        if let last = settings.silentTapRelaunchAt, abs(last.timeIntervalSinceNow) < Self.restartWindow {
+            log.notice("keys are typed and none arrive, after a restart too: the permission is an older copy's")
+            setHearing(.deaf)
+            return
         }
+        log.notice("keys are typed and none arrive; restarting once")
+        settings.silentTapRelaunchAt = .now
+        Launch.restart()
     }
 
-    private func markAccessRequested() {
-        settings.askedForAccess = true
-        model.accessRequested = true
-    }
-
-    /// The system's own prompt, which also adds Switchtone to the Input Monitoring list. Asked off the main
-    /// thread, since the call goes to the permission service.
-    private nonisolated static func showAccessPrompt() {
-        DispatchQueue.global(qos: .userInitiated).async { _ = CGRequestListenEventAccess() }
-    }
-
-    /// Once the tap runs, make sure keys really come through. If the user
-    /// types (the system's own last-key clock moves) but the tap has seen
-    /// nothing, macOS wants a fresh process: relaunch quietly, once. If the
-    /// fresh process is deaf too, the grant belongs to another copy and
-    /// the panel asks for the switch to be turned off and on.
-    private func watchForSilentTap() {
-        let startedAt = Date()
-        let receivedAtStart = listener.counters.received
-        silentTapTimer?.invalidate()
-        let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let verdict = SilentTap.verdict(
-                    heard: self.listener.counters.received > receivedAtStart,
-                    elapsed: Date().timeIntervalSince(startedAt),
-                    sinceLastKey: CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown),
-                    secureInput: IsSecureEventInputEnabled(),
-                    sinceRelaunch: self.settings.silentTapRelaunchAt.map { Date().timeIntervalSince($0) })
-                switch verdict {
-                case .wait:
-                    // Keys are being typed but another app has secure keyboard entry on: macOS hides every
-                    // key from every tap then. Say so once, so a quiet counter is not mistaken for a deaf tap.
-                    if !self.loggedSecureInput, IsSecureEventInputEnabled(),
-                       CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown) < Date().timeIntervalSince(startedAt) {
-                        self.loggedSecureInput = true
-                        self.log.notice("secure keyboard entry is on in another app; macOS hides keys from every tap until it ends")
-                    }
-                    return
-                case .healthy, .gaveUp:
-                    if verdict == .healthy, self.silentAfterRelaunch {
-                        self.silentAfterRelaunch = false
-                        self.model.permission = .granted
-                        self.onStateChange?()
-                    }
-                case .relaunch:
-                    self.log.notice("keys typed but none reached Switchtone; relaunching once")
-                    self.settings.silentTapRelaunchAt = Date()
-                    self.relaunch()
-                case .stale:
-                    if !self.silentAfterRelaunch {
-                        self.log.notice("keys typed but none reached Switchtone after a relaunch; the grant is stale")
-                        self.model.permission = .stale
-                        self.silentAfterRelaunch = true
-                        self.onStateChange?()
-                    }
-                    return   // keep watching: the first key heard clears it
-                }
-                self.silentTapTimer?.invalidate()
-                self.silentTapTimer = nil
-            }
-        }
-        timer.tolerance = 1
-        RunLoop.main.add(timer, forMode: .common)
-        silentTapTimer = timer
-    }
-
-    private func relaunch() {
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.createsNewApplicationInstance = true
-        configuration.activates = false
-        // The new process waits for this one to finish quitting (see SingleInstance).
-        configuration.arguments = [SingleInstance.relaunchArgument]
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
-            let message = error?.localizedDescription
-            Task { @MainActor in
-                if let message {
-                    Logger(subsystem: "info.gabrimatic.switchtone", category: "app").error("relaunch failed: \(message, privacy: .public)")
-                } else {
-                    NSApp.terminate(nil)
-                }
-            }
-        }
-    }
-
-    /// Revoking Input Monitoring disables a running tap; go back to waiting.
-    /// A tap macOS has switched off is caught at once; for a tap that still
-    /// looks healthy the grant is confirmed off the main thread.
-    func checkTapHealth() {
-        guard model.permission == .granted, listener.isRunning else { return }
-        if !listener.isHealthy { return revokedGrant() }
-        Task { @MainActor [weak self] in
-            guard !(await InputAccess.preflight()), let self else { return }
-            // Still the same tap, and the grant is gone.
-            if self.model.permission == .granted, self.listener.isRunning { self.revokedGrant() }
-        }
-    }
-
-    private func revokedGrant() {
-        log.notice("input monitoring revoked; waiting for it again")
+    /// A tap macOS has switched off is started again, or given up when the permission is gone.
+    func checkTap() {
+        AccessCenter.shared.refresh()
+        guard listener.isRunning, !listener.isHealthy else { return }
         listener.stop()
-        startListening()
+        accessChanged()
+    }
+
+    /// The button for a missing permission: the window with the steps, and the question itself.
+    func requestAccess() {
+        onNeedsAccess?()
+        if let access { AccessCenter.shared.request(access) }
     }
 
     // MARK: Actions
 
-    func toggleEnabled() { setEnabled(!settings.enabled) }
-
     func setEnabled(_ on: Bool) {
         settings.enabled = on
         model.enabled = on
-        // Switching the sounds on without the permission is the first need for it: ask now.
-        if on, model.permission == .missing, !model.accessRequested { requestAccessPrompt() }
-        if on { if model.audible { sound.warmUp() } } else { sound.stop() }
         log.notice("sounds \(on ? "on" : "off", privacy: .public)")
         publishSharedState()
+        audibilityChanged()
+    }
+
+    /// The shortcut and Option-click, with nothing of Switchtone's on screen. Turning the sounds on without the
+    /// permission shows what is missing.
+    func toggleFromAfar() {
+        setEnabled(!model.enabled)
+        Haptics.perform(.generic)
+        if model.enabled, model.hearing != .hears { onNeedsAccess?() }
+    }
+
+    /// `audition` plays the new switch once: for a choice made with the keyboard, which no hover came before.
+    func choose(_ profile: Profile, audition: Bool = false) {
+        guard profile != model.profile else { return }
+        if audition { stopPreview() }
+        settings.profile = profile
+        model.profile = profile
+        auditionNext = audition
+        Haptics.perform(.generic)
+        loadProfile(profile)
         onStateChange?()
     }
 
-    func choose(_ profile: Profile) {
-        guard profile != model.profile else { return }
-        settings.profile = profile
-        model.profile = profile
-        Haptics.perform(.generic)
-        loadProfile(profile)
-    }
-
-    /// `final` is true when the slider is released: then play the new level once.
+    /// `final` is true when the slider is released: then the new level plays once.
     func setVolume(_ value: Float, final: Bool) {
-        let old = settings.volume
-        settings.volume = value
-        model.volume = settings.volume
-        // A detent at the ends of the scale, as the system volume slider has.
-        if (old > 0 && value <= 0) || (old < 1 && value >= 1) { Haptics.perform(.levelChange) }
-        // At silence nothing plays, so the output is released at once; the first
-        // step above it brings the output back before the next key.
-        let wasMuted = old <= AppModel.silentVolume, isMuted = model.volumeMuted
-        if isMuted != wasMuted {
-            if isMuted { sound.stop() } else if model.audible { sound.warmUp() }
-            onStateChange?()
+        let old = model.volume, wasMuted = model.volumeMuted
+        if value != old {
+            settings.volume = value
+            model.volume = settings.volume
+            // A detent at the ends of the scale, as the system volume slider has.
+            if (old > 0 && model.volume <= 0) || (old < 1 && model.volume >= 1) { Haptics.perform(.levelChange) }
+            // At silence nothing plays, so the output is let go; the first step above it brings it back
+            // before the next key.
+            if model.volumeMuted != wasMuted { audibilityChanged() }
         }
-        if final, !model.volumeMuted {
+        if final, model.mayPlay {
             sound.preview([Strike(keyClass: .key, down: true, keyCode: 5, intensity: 0.6)], volume: model.volume)
         }
     }
@@ -559,7 +358,7 @@ final class AppController {
         settings.spatial = on
         model.spatial = on
         sound.configure(spatial: on, headTracking: settings.headTracking)
-        if !model.volumeMuted { sound.preview(Self.phrase(spread: true), volume: model.volume) }
+        if model.mayPlay { sound.preview(Self.phrase(spread: true), volume: model.volume) }
     }
 
     func setHeadTracking(_ on: Bool) {
@@ -568,7 +367,6 @@ final class AppController {
         sound.configure(spatial: settings.spatial, headTracking: on)
     }
 
-    /// Settings > Sounds > Trackpad tick.
     func setTrackpadTick(_ on: Bool) {
         settings.trackpadTick = on
         model.trackpadTick = on
@@ -580,12 +378,44 @@ final class AppController {
         model.muteSecure = on
     }
 
+    func setMuteWithMicrophone(_ on: Bool) {
+        settings.muteWithMicrophone = on
+        model.muteWithMicrophone = on
+        followMicrophone()
+    }
+
+    private func followMicrophone() {
+        if model.muteWithMicrophone { microphone.start() } else { microphone.stop() }
+    }
+
+    private func microphoneChanged(_ on: Bool) {
+        let on = on && model.muteWithMicrophone
+        guard on != model.microphoneOn else { return }
+        settings.live.set(microphoneOn: on)
+        model.microphoneOn = on
+        log.notice("microphone \(on ? "in use, muted" : "free again", privacy: .public)")
+        audibilityChanged()
+    }
+
     func setFocusMuted(_ muted: Bool) {
+        guard muted != model.focusMuted else { return }
         settings.focusMuted = muted
         model.focusMuted = muted
-        if muted { sound.stop() }
         log.notice("focus filter: \(muted ? "muted" : "not muted", privacy: .public)")
-        onStateChange?()
+        audibilityChanged()
+    }
+
+    /// A Focus can end while Switchtone is not running, and nobody would lift the mute then.
+    private func catchUpWithFocus() {
+        guard model.focusMuted else { return }
+        Task { @MainActor [weak self] in
+            do {
+                self?.setFocusMuted(try await SwitchtoneFocusFilter.current.mute ?? false)
+            } catch {
+                // No filter of Switchtone's is active, or macOS does not run it for this build.
+                self?.setFocusMuted(false)
+            }
+        }
     }
 
     /// Settings > General > Show menu bar icon. Everything stays reachable from Settings either way.
@@ -594,79 +424,6 @@ final class AppController {
         model.showMenuBarIcon = on
         log.notice("menu bar icon \(on ? "shown" : "hidden", privacy: .public)")
         onMenuBarIconChange?()
-    }
-
-    func setLogin(_ on: Bool) {
-        if LoginItem.needsApproval {
-            LoginItem.openSettings()
-            return
-        }
-        if let error = LoginItem.set(on) {
-            model.login = .failed
-            log.error("login item change failed: \(error, privacy: .public)")
-        } else {
-            refreshLogin()
-        }
-    }
-
-    func openLoginItems() { LoginItem.openSettings() }
-
-    /// `offMain` reads the status (a call to the system's background-item service) on a
-    /// background task, for the moment the panel opens.
-    func refreshLogin(offMain: Bool = false) {
-        func login(_ status: SMAppService.Status) -> AppModel.Login {
-            status == .enabled ? .on : (status == .requiresApproval ? .needsApproval : .off)
-        }
-        guard offMain else { model.login = login(LoginItem.status); return }
-        guard let probe = loginProbe else { return }
-        Task { @MainActor [weak self] in
-            let status = await Task.detached(priority: .userInitiated) { probe() }.value
-            self?.model.login = login(status)
-        }
-    }
-
-    func quit() { NSApp.terminate(nil) }
-
-    func openSettings() { onShowSettings?() }
-
-    // MARK: Windows
-
-    /// The welcome window's Done button.
-    func completeOnboarding() {
-        settings.setOnboardingCompleted(true)
-        model.onboardingPending = false
-    }
-
-    /// Settings > Permissions > Show Again: the welcome window shows again.
-    func resetOnboarding() {
-        settings.setOnboardingCompleted(false)
-        model.onboardingPending = true
-        onShowOnboarding?()
-    }
-
-    /// A Switchtone window (welcome, Settings) opened or the last one closed. While one is open the grant is
-    /// read once a second and the login item's state is refreshed, so the rows are always current.
-    func windowsChanged(anyOpen: Bool) {
-        windowTimer?.invalidate()
-        windowTimer = nil
-        guard anyOpen else {
-            if model.permission != .granted { watchForGrant() }
-            return
-        }
-        refreshLogin(offMain: true)
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                if self.model.permission == .granted { self.checkTapHealth() } else { self.retryListening() }
-            }
-        }
-        timer.tolerance = 0.25
-        RunLoop.main.add(timer, forMode: .common)
-        windowTimer = timer
-        if model.permission != .granted { retryListening() }
-        permissionTimer?.invalidate()
-        permissionTimer = nil
-        permissionInterval = 0
     }
 
     /// Tells the Control Center control whether the sounds are on.
@@ -678,26 +435,49 @@ final class AppController {
         ControlCenter.shared.reloadControls(ofKind: SharedState.controlKind)
     }
 
-    /// On quit: the control shows off and unavailable-looking state until the next launch re-publishes.
+    /// On quit: the control shows off until the next launch says otherwise.
     func publishNotRunning() {
-        _ = SharedState.writeEnabled(false)
+        SharedState.writeEnabled(false)
         ControlCenter.shared.reloadControls(ofKind: SharedState.controlKind)
     }
 
-    /// Whether the latest profile choice has been swapped in.
-    var loadedProfile: Profile? { sound.bankProfile }
+    // MARK: The panel and the windows
 
-    // MARK: Panel
+    enum Surface { case panel, window }
 
-    func panelWillOpen() {
-        log.notice("panel opened: \(self.diagnostics, privacy: .public)")
-        checkTapHealth()
-        if model.permission != .granted { retryListening() }
-        refreshLogin(offMain: true)
-        if model.audible { sound.warmUp() }
-        // Decode the other two profiles' preview banks now, in the background,
-        // so the first hover over a card plays at once and costs the main thread nothing.
+    /// The panel or a window opened or closed. While one is open, the sounds to try are at hand and hidden
+    /// keys are noticed; with both closed neither costs anything.
+    func surface(_ surface: Surface, isOpen: Bool) {
+        if isOpen { openSurfaces.insert(surface) } else { openSurfaces.remove(surface) }
+        if !isOpen { stopPreview() }
+        if openSurfaces.isEmpty {
+            surfaceTimer?.invalidate()
+            surfaceTimer = nil
+            model.keysHidden = false
+            if !previewLoads.isEmpty {
+                previewLoads.removeAll()
+                Self.returnFreedMemory()
+            }
+            return
+        }
+        guard isOpen else { return }
+        log.notice("opened: \(self.diagnostics, privacy: .public)")
+        checkTap()
+        runOutput()
+        // The other two profiles are decoded now, in the background, so the first hover over a card plays at
+        // once and costs the main thread nothing.
         for profile in Profile.allCases where profile != model.profile { _ = previewLoad(profile) }
+        guard surfaceTimer == nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let hidden = IsSecureEventInputEnabled()
+                if hidden != self.model.keysHidden { self.model.keysHidden = hidden }
+            }
+        }
+        timer.tolerance = 0.3
+        RunLoop.main.add(timer, forMode: .common)
+        surfaceTimer = timer
     }
 
     /// The preview bank for a profile, decoded once off the main thread. Nil when its sounds cannot be read.
@@ -711,27 +491,19 @@ final class AppController {
         return task
     }
 
-    func panelDidClose() {
-        stopPreview()
-        if !previewLoads.isEmpty {
-            previewLoads.removeAll()
-            Self.returnFreedMemory()
-        }
-        model.waitingForGrant = model.waitingForGrant && model.permission != .granted
-    }
+    /// Resting the pointer on a card plays a short phrase in that switch. Sweeping across the cards stays quiet.
+    func startPreview(_ profile: Profile) { play(profile, after: .milliseconds(280)) }
 
-    /// Hovering a card plays a short phrase in that profile after a short
-    /// dwell, so sweeping the pointer across the cards stays quiet.
-    func startPreview(_ profile: Profile) {
+    private func play(_ profile: Profile, after wait: Duration) {
         previewTask?.cancel()
         previewTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(280))
-            guard let self, !Task.isCancelled, !self.model.volumeMuted else { return }
+            if wait > .zero { try? await Task.sleep(for: wait) }
+            guard let self, !Task.isCancelled, self.model.mayPlay else { return }
             var bank: SoundBank?
             if profile != self.sound.bankProfile {
-                // Usually ready already (started when the panel opened); never decoded on this thread.
+                // Usually ready already; never decoded on this thread.
                 bank = await self.previewLoad(profile).value
-                guard bank != nil, !Task.isCancelled, !self.model.volumeMuted else { return }
+                guard bank != nil, !Task.isCancelled, self.model.mayPlay else { return }
             }
             self.model.previewing = profile
             self.sound.preview(Self.phrase(spread: false), volume: self.model.volume, bank: bank)
@@ -749,9 +521,16 @@ final class AppController {
         }
     }
 
+    /// One key of the keyboard drawn in Settings, pressed or let go with the pointer.
+    func strike(_ keyCode: Int64, down: Bool) {
+        guard model.mayPlay else { return }
+        if down, model.trackpadTick { tick.fire() }
+        sound.preview([Strike(keyClass: KeyClass(keyCode: keyCode), down: down, keyCode: keyCode, intensity: 0.2)], volume: model.volume)
+    }
+
     /// "hello" and a space, typed at an easy pace. `spread` walks it from the
     /// left of the keyboard to the right so the 3D width is heard.
-    nonisolated static func phrase(spread: Bool) -> [Strike] {
+    private nonisolated static func phrase(spread: Bool) -> [Strike] {
         let keys: [Int64] = spread ? [50, 13, 3, 38, 31, 51] : [4, 14, 37, 37, 31, 49]
         let downs: [Double] = [0, 0.12, 0.22, 0.35, 0.45, 0.62]
         var strikes: [Strike] = []
@@ -765,7 +544,7 @@ final class AppController {
 
     /// Decoding a bank goes through large temporary arrays; give their pages
     /// back to the system instead of keeping them as empty malloc regions.
-    nonisolated static func returnFreedMemory() {
+    private nonisolated static func returnFreedMemory() {
         malloc_zone_pressure_relief(nil, 0)
     }
 

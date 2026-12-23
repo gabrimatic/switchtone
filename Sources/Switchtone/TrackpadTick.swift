@@ -114,10 +114,9 @@ final class TrackpadTick: @unchecked Sendable {
     private let idleClose: TimeInterval
     private let wake = DispatchSemaphore(value: 0)
     private let pending = Atomic<Bool>(false)
-    private let given = Atomic<Bool>(false)
     private let started = Atomic<Bool>(false)
     private let ticks = Atomic<Int>(0)
-    private let log = Logger(subsystem: "info.gabrimatic.switchtone", category: "tick")
+    private let log = AppFacts.log("tick")
 
     init(actuator: any TickActuator, idleClose: TimeInterval = TrackpadTick.idleClose) {
         self.actuator = actuator
@@ -125,8 +124,6 @@ final class TrackpadTick: @unchecked Sendable {
     }
 
     var count: Int { ticks.load(ordering: .relaxed) }
-    /// True once the failures have used up the limit.
-    var hasGivenUp: Bool { given.load(ordering: .relaxed) }
 
     /// Starts the thread. Safe to call again.
     func start() {
@@ -169,7 +166,6 @@ final class TrackpadTick: @unchecked Sendable {
             isOpen = false
             failures += 1
             if failures == Self.failureLimit {
-                given.store(true, ordering: .relaxed)
                 log.notice("trackpad tick stopped after \(Self.failureLimit) failures in a row")
             }
         }

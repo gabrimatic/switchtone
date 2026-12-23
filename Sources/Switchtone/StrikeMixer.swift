@@ -111,12 +111,22 @@ final class StrikeMixer: @unchecked Sendable {
         var body2: Float = 0
         /// The length of the current fade-out.
         var fadeLength = StrikeMixer.fadeFrames
+        /// What it last put out, and what is left of the strike it took this voice from.
+        var lastLeft: Float = 0
+        var lastRight: Float = 0
+        var restLeft: Float = 0
+        var restRight: Float = 0
     }
 
-    /// Rolls off the tone of a soft strike (the same corner as `SoundBank.soften`).
+    /// Rolls off the tone of a soft strike: above `SoundBank.softCorner` it drops by about 6 dB.
     static let softCoefficient = Float(exp(-2 * Double.pi * SoundBank.softCorner / SoundBank.rate))
     /// A cut preview fades over 2 ms, so it never clicks.
     static let fadeFrames = 96
+    /// When every voice is busy the oldest gives way. Its last level falls away over about 2 ms under the
+    /// new hit, instead of stopping dead, which would click.
+    static let restDecay = Float(exp(-1 / (0.0007 * SoundBank.rate)))
+    /// How long `quiet` takes to reach silence, with room for the output buffer.
+    static let quietSeconds = 0.02
     /// A slow strike rings out over 80 ms, a strike at full typing speed over 40 ms. The hit is over in
     /// a fraction of that and the rest is a quiet tail. Nothing cuts a strike off: like keys on a real
     /// board, each one sounds on its own and they overlap freely.
@@ -141,6 +151,7 @@ final class StrikeMixer: @unchecked Sendable {
     private let framesPerTick: Double
     private let forgetAll = Atomic<Bool>(false)
     private let cutPreviews = Atomic<Bool>(false)
+    private let fadeAll = Atomic<Bool>(false)
     /// True: the stereo block plays. False: the per-voice blocks do.
     private let directPath = Atomic<Bool>(true)
 
@@ -174,6 +185,14 @@ final class StrikeMixer: @unchecked Sendable {
         cutPreviews.store(true, ordering: .releasing)
     }
 
+    /// Fades every voice out and drops what is queued, so the output can stop without a click. It is silent
+    /// `quietSeconds` later.
+    func quiet() {
+        keyRing.discardQueued()
+        previewRing.discardQueued()
+        fadeAll.store(true, ordering: .releasing)
+    }
+
     // MARK: Render thread
 
     private func take() {
@@ -182,6 +201,9 @@ final class StrikeMixer: @unchecked Sendable {
         }
         if cutPreviews.exchange(false, ordering: .acquiringAndReleasing) {
             for i in firstPreviewSlot..<voiceCount where voices[i].active && voices[i].fade < 0 { fadeOut(voices + i, over: Self.fadeFrames) }
+        }
+        if fadeAll.exchange(false, ordering: .acquiringAndReleasing) {
+            for i in 0..<voiceCount where voices[i].active && voices[i].fade < 0 { fadeOut(voices + i, over: Self.fadeFrames) }
         }
         var now: UInt64 = 0
         while let command = keyRing.pop() {
@@ -220,13 +242,16 @@ final class StrikeMixer: @unchecked Sendable {
         let hold = length / 12
         let w = 2 * Double.pi * Double(command.bodyHz) / SoundBank.rate
         let r = exp(-1 / (Self.bodyDamping * SoundBank.rate))
+        let old = voices[Int(command.slot)]
+        let restLeft = old.active ? old.lastLeft + old.restLeft : 0, restRight = old.active ? old.lastRight + old.restRight : 0
         voices[Int(command.slot)] = Voice(active: true, left: command.sample.left, right: command.sample.right, frames: command.sample.frames,
                                           position: 0, step: Double(command.step), gainLeft: command.gainLeft * room, gainRight: command.gainRight * room,
                                           delayLeft: Int(command.delayLeft), delayRight: Int(command.delayRight),
                                           softness: command.softness, wait: wait, length: length, hold: hold,
                                           decay: Float(pow(Self.ringFloor, 1 / Double(length - hold))),
                                           bodyA: Float(2 * r * cos(w)), bodyB: Float(-r * r),
-                                          bodyDrive: command.bodyDrive * Float(sin(w)) * Self.bodyLevel)
+                                          bodyDrive: command.bodyDrive * Float(sin(w)) * Self.bodyLevel,
+                                          restLeft: restLeft, restRight: restRight)
     }
 
     /// Catmull-Rom, the frames outside the sample being silence.
@@ -247,6 +272,15 @@ final class StrikeMixer: @unchecked Sendable {
         guard let left = v.pointee.left, let right = v.pointee.right else { v.pointee.active = false; return }
         let frames = v.pointee.frames, step = v.pointee.step
         let softness = v.pointee.softness, a = Self.softCoefficient
+        if v.pointee.restLeft != 0 || v.pointee.restRight != 0 {
+            for j in 0..<count {
+                out[j] += v.pointee.restLeft
+                outRight?[j] += v.pointee.restRight
+                v.pointee.restLeft *= Self.restDecay
+                v.pointee.restRight *= Self.restDecay
+            }
+            if abs(v.pointee.restLeft) + abs(v.pointee.restRight) < 0.000_01 { v.pointee.restLeft = 0; v.pointee.restRight = 0 }
+        }
         var i = 0
         if v.pointee.wait > 0 {
             i = min(count, v.pointee.wait)
@@ -279,10 +313,13 @@ final class StrikeMixer: @unchecked Sendable {
                 v.pointee.fade -= 1
             }
             if let outRight {
-                out[i] += l * v.pointee.gainLeft * gain
-                outRight[i] += r * v.pointee.gainRight * gain
+                v.pointee.lastLeft = l * v.pointee.gainLeft * gain
+                v.pointee.lastRight = r * v.pointee.gainRight * gain
+                out[i] += v.pointee.lastLeft
+                outRight[i] += v.pointee.lastRight
             } else {
-                out[i] += 0.5 * (l + r) * v.pointee.gainLeft * gain
+                v.pointee.lastLeft = 0.5 * (l + r) * v.pointee.gainLeft * gain
+                out[i] += v.pointee.lastLeft
             }
             v.pointee.position += step
             v.pointee.played += 1

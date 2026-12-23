@@ -8,7 +8,7 @@ cd "${0:A:h}"
 TARGET=arm64-apple-macos26.0
 FRAMEWORKS=(-framework AppKit -framework SwiftUI -framework AVFoundation -framework CoreAudio -framework AudioToolbox
   -framework Carbon -framework ServiceManagement -framework AppIntents -framework WidgetKit)
-LIB_SOURCES=(${(f)"$(ls Sources/Switchtone/*.swift | grep -v '/main.swift$')"} Sources/Shared/*.swift)
+SOURCES=(Sources/Switchtone/*.swift Sources/Kit/*.swift Sources/Shared/*.swift)
 APP_FLAGS=(-D SWITCHTONE_APP)
 
 APP=build/Switchtone.app
@@ -33,9 +33,9 @@ intents_metadata() { # <module> <binary> <output dir> <sources...>
 }
 CONST_FLAGS=(-Xfrontend -const-gather-protocols-file -Xfrontend "${PWD}/scripts/appintents-protocols.json")
 
-swiftc -O -wmo -swift-version 6 -target $TARGET -module-name Switchtone $APP_FLAGS $FRAMEWORKS Sources/Switchtone/*.swift Sources/Shared/*.swift \
+swiftc -O -wmo -swift-version 6 -target $TARGET -module-name Switchtone $APP_FLAGS $FRAMEWORKS $SOURCES \
   -o "$APP/Contents/MacOS/Switchtone" -emit-const-values-path build/meta/Switchtone.swiftconstvalues $CONST_FLAGS
-intents_metadata Switchtone "$APP/Contents/MacOS/Switchtone" "$APP/Contents/Resources" Sources/Switchtone/*.swift Sources/Shared/*.swift
+intents_metadata Switchtone "$APP/Contents/MacOS/Switchtone" "$APP/Contents/Resources" $SOURCES
 
 # The Control Center control: a sandboxed WidgetKit extension inside the app. An app extension's entry point
 # is NSExtensionMain; without it macOS 27 stops the extension at launch.
@@ -53,7 +53,7 @@ ditto Resources/Fonts "$APP/Contents/Resources/Fonts"
 # The icon tool compiles with the app's own mark, so the icon and the menu bar image are one drawing.
 # It writes an Icon Composer document, and actool turns that into Assets.car and AppIcon.icns. actool needs
 # absolute paths: its helper process keeps the working directory of whichever run started it.
-swiftc -parse-as-library -target $TARGET Sources/Switchtone/BrandMark.swift scripts/make-icon.swift -o build/make-icon
+swiftc -parse-as-library -target $TARGET Sources/Kit/Mark.swift Sources/Switchtone/BrandMark.swift scripts/make-icon.swift -o build/make-icon
 build/make-icon build/AppIcon.icon
 xcrun actool "$PWD/build/AppIcon.icon" --compile "$PWD/$APP/Contents/Resources" --output-format human-readable-text --warnings --errors \
   --output-partial-info-plist "$PWD/build/icon-info.plist" --app-icon AppIcon --include-all-app-icons --enable-on-demand-resources NO \
@@ -62,10 +62,10 @@ xcrun actool "$PWD/build/AppIcon.icon" --compile "$PWD/$APP/Contents/Resources" 
 [[ -f "$APP/Contents/Resources/Assets.car" ]] || { cat build/actool.log >&2; echo "error: the app icon did not compile" >&2; exit 1; }
 rm -rf build/AppIcon.icon build/make-icon build/actool.log build/icon-info.plist build/meta
 
-# Signing. SWITCHTONE_SIGN_IDENTITY names a code-signing identity in the keychain, or "-" for ad hoc, which is what
-# releases use. A stable identity keeps the Input Monitoring grant across rebuilds (the designated requirement names
-# the certificate, not the binary hash). Unset, the build uses the identity named below when the keychain has
-# it and signs ad hoc otherwise.
+# Signing. SWITCHTONE_SIGN_IDENTITY names a code-signing identity in the keychain, or "-" for ad hoc.
+# A stable identity keeps the Input Monitoring grant across rebuilds (the designated requirement names the
+# certificate, not the binary hash). Unset, the build uses the release identity named below when the keychain
+# has it and signs ad hoc otherwise.
 IDENTITY="${SWITCHTONE_SIGN_IDENTITY:-Gabrimatic Local Signing}"
 if [[ "$IDENTITY" != "-" ]] && ! security find-identity -p codesigning | grep -qF "\"$IDENTITY\""; then
   [[ -n "${SWITCHTONE_SIGN_IDENTITY:-}" ]] && { echo "error: signing identity \"$IDENTITY\" not found in the keychain" >&2; exit 1; }

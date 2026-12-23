@@ -79,9 +79,6 @@ final class SoundBank: @unchecked Sendable {
         samples.deallocate()
     }
 
-    /// The bytes the samples take.
-    var byteCount: Int { frameCount * 2 * MemoryLayout<Float>.size }
-
     /// The recordings for a class and direction, falling back to plain keys. Allocates nothing.
     func variants(_ keyClass: KeyClass, down: Bool) -> UnsafeBufferPointer<Sample>? {
         var entry = table[Self.index(keyClass, down: down)]
@@ -183,18 +180,6 @@ final class SoundBank: @unchecked Sendable {
             }
         }
         return out
-    }
-
-    /// The same strike pressed gently: the content above `softCorner` drops by about 6 dB (half of a
-    /// one-pole high band removed), the body stays. A voice does this while it reads; this is the same
-    /// filter in one piece.
-    static func soften(_ samples: [Float], rate: Double) -> [Float] {
-        let a = Float(exp(-2 * Double.pi * softCorner / rate))
-        var low: Float = 0
-        return samples.map { x in
-            low = (1 - a) * x + a * low
-            return x - softAmount * (x - low)
-        }
     }
 
     /// A wire stabilizer rattles: as the long key lands, the wire ends knock in

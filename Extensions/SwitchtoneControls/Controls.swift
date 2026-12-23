@@ -32,6 +32,6 @@ struct SoundsControl: ControlWidget {
             }
         }
         .displayName("Switchtone")
-        .description("Shows whether Switchtone's keyboard sounds are on, and turns them on or off.")
+        .description("Shows whether Switchtone’s keyboard sounds are on, and turns them on or off.")
     }
 }

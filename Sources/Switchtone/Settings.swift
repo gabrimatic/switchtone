@@ -5,6 +5,7 @@ import Synchronization
 final class LiveSettings: Sendable {
     private let enabled = Atomic<Bool>(true)
     private let focusMuted = Atomic<Bool>(false)
+    private let microphoneOn = Atomic<Bool>(false)
     private let muteSecure = Atomic<Bool>(true)
     private let trackpadTick = Atomic<Bool>(true)
     private let volumeBits = Atomic<UInt32>(Float(0.6).bitPattern)
@@ -12,7 +13,7 @@ final class LiveSettings: Sendable {
     var gate: KeyListener.Gate {
         // A silent volume skips the strike altogether: no output to wake, nothing to hold.
         KeyListener.Gate(enabled: enabled.load(ordering: .relaxed) && !focusMuted.load(ordering: .relaxed)
-                             && volume > AppModel.silentVolume,
+                             && !microphoneOn.load(ordering: .relaxed) && volume > AppModel.silentVolume,
                          muteSecure: muteSecure.load(ordering: .relaxed))
     }
 
@@ -21,6 +22,7 @@ final class LiveSettings: Sendable {
 
     func set(enabled value: Bool) { enabled.store(value, ordering: .relaxed) }
     func set(focusMuted value: Bool) { focusMuted.store(value, ordering: .relaxed) }
+    func set(microphoneOn value: Bool) { microphoneOn.store(value, ordering: .relaxed) }
     func set(muteSecure value: Bool) { muteSecure.store(value, ordering: .relaxed) }
     func set(volume value: Float) { volumeBits.store(value.bitPattern, ordering: .relaxed) }
     func set(trackpadTick value: Bool) { trackpadTick.store(value, ordering: .relaxed) }
@@ -34,13 +36,12 @@ final class Settings {
         static let profile = "profile"
         static let volume = "volume"
         static let muteSecure = "muteWhenTypingPasswords"
-        static let loginConfigured = "loginConfigured"
+        static let muteWithMicrophone = "muteWithMicrophone"
         static let spatial = "spatial"
         static let headTracking = "headTracking"
         static let focusMuted = "focusMuted"
         static let showMenuBarIcon = "showMenuBarIcon"
         static let trackpadTick = "trackpadTick"
-        static let askedForAccess = "askedForInputMonitoring"
         static let silentTapRelaunchAt = "silentTapRelaunchAt"
         static let onboardingCompleted = "onboardingCompleted"
     }
@@ -54,13 +55,15 @@ final class Settings {
     }
 
     /// The keys the app watches for writes from outside (`defaults write`, a script, another tool).
-    static let watchedKeys = [Keys.enabled, Keys.profile, Keys.volume, Keys.muteSecure, Keys.spatial, Keys.headTracking, Keys.focusMuted, Keys.showMenuBarIcon, Keys.trackpadTick]
+    static let watchedKeys = [Keys.enabled, Keys.profile, Keys.volume, Keys.muteSecure, Keys.muteWithMicrophone, Keys.spatial,
+                              Keys.headTracking, Keys.focusMuted, Keys.showMenuBarIcon, Keys.trackpadTick]
 
     private static let initial: [String: Any] = [
         Keys.enabled: true,
         Keys.profile: Profile.tactile.rawValue,
         Keys.volume: 0.6,
         Keys.muteSecure: true,
+        Keys.muteWithMicrophone: false,
         Keys.spatial: true,
         Keys.headTracking: true,
         Keys.focusMuted: false,
@@ -131,6 +134,12 @@ final class Settings {
         set { defaults.set(newValue, forKey: Keys.muteSecure); live.set(muteSecure: newValue) }
     }
 
+    /// Off by default: some apps keep a microphone open all day, and Switchtone would then never sound.
+    var muteWithMicrophone: Bool {
+        get { defaults.bool(forKey: Keys.muteWithMicrophone) }
+        set { defaults.set(newValue, forKey: Keys.muteWithMicrophone) }
+    }
+
     var volume: Float {
         get {
             guard let number = defaults.object(forKey: Keys.volume) as? NSNumber, number.doubleValue.isFinite else { return 0.6 }
@@ -158,30 +167,18 @@ final class Settings {
         set { defaults.set(newValue, forKey: Keys.headTracking) }
     }
 
-    /// Whether Switchtone has already used the system's Input Monitoring prompt, which macOS shows once.
-    /// The welcome window (or the first need for it) asks; after that the panel and Settings explain it.
-    var askedForAccess: Bool {
-        get { defaults.bool(forKey: Keys.askedForAccess) }
-        set { defaults.set(newValue, forKey: Keys.askedForAccess) }
+    /// The welcome window was finished.
+    var onboardingCompleted: Bool {
+        get { defaults.bool(forKey: Keys.onboardingCompleted) }
+        set { defaults.set(newValue, forKey: Keys.onboardingCompleted) }
     }
-
-    /// Whether the welcome window still has to be shown: until it closes, and again after "Show Again".
-    var onboardingNeeded: Bool { !defaults.bool(forKey: Keys.onboardingCompleted) }
-
-    func setOnboardingCompleted(_ done: Bool) { defaults.set(done, forKey: Keys.onboardingCompleted) }
 
     /// When Switchtone last relaunched itself because its event tap heard nothing.
     var silentTapRelaunchAt: Date? {
         get { defaults.object(forKey: Keys.silentTapRelaunchAt) as? Date }
         set { defaults.set(newValue, forKey: Keys.silentTapRelaunchAt) }
     }
-
-    var loginConfigured: Bool {
-        get { defaults.bool(forKey: Keys.loginConfigured) }
-        set { defaults.set(newValue, forKey: Keys.loginConfigured) }
-    }
 }
-
 
 /// Reports writes to the settings keys from anywhere, this process included (key-value observing on
 /// `UserDefaults` is the mechanism the system documents for changes made by another process). The
@@ -202,9 +199,5 @@ final class DefaultsObserver: NSObject, @unchecked Sendable {
     override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey: Any]?,
                                context: UnsafeMutableRawPointer?) {
         onChange()
-    }
-
-    func invalidate() {
-        for key in keys { defaults.removeObserver(self, forKeyPath: key) }
     }
 }

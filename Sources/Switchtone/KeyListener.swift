@@ -8,9 +8,13 @@ import os
 /// panel, the main thread or anything else never delays a sound.
 ///
 /// The tap needs the Input Monitoring permission. Without it macOS may still
-/// create the tap but deliver no key events, so the owner checks
-/// `CGPreflightListenEventAccess()` before `start()` and retries until both
-/// succeed; a grant in System Settings takes effect without a relaunch.
+/// create the tap but deliver no key events, so the owner starts it only once
+/// the permission is there; a grant in System Settings takes effect without a
+/// relaunch.
+///
+/// It learns which key moved, never what it types: no character is read,
+/// nothing is stored or logged, and a strike carries only which key it was,
+/// to place its sound.
 ///
 /// Everything the callback touches is either owned by the tap thread or an
 /// atomic: no lock can make a keystroke wait.
@@ -48,29 +52,22 @@ final class KeyListener: @unchecked Sendable {
         var muteSecure: Bool
     }
 
-    /// Control-Option-Command-K. Not bound by macOS or common apps.
-    static let shortcutKeyCode: Int64 = 40
-    static let shortcutFlags: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand]
-    static let shortcutSymbols = ["⌃", "⌥", "⌘", "K"]
-    static let shortcutDisplay = shortcutSymbols.joined()
-    static let shortcutSpoken = "Control Option Command K"
+    /// The top row's media keys (volume, brightness, play) arrive as `NSEvent.EventType.systemDefined`, which
+    /// Core Graphics has no name for: the subtype for a key, and where its number and state are.
+    private static let mediaKeyEvent: UInt32 = 14
+    private static let mediaKeySubtype: Int64 = 8
+    private static let subtypeField = CGEventField(rawValue: 99)
+    private static let dataField = CGEventField(rawValue: 149)
 
-    /// Exactly Control-Option-Command-K; with Shift added it is someone else's shortcut.
-    static func isShortcut(keyCode: Int64, flags: CGEventFlags) -> Bool {
-        let relevant: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand, .maskShift]
-        return keyCode == shortcutKeyCode && flags.intersection(relevant) == shortcutFlags
-    }
-
-    /// What the tap hears: key presses, releases and modifier changes, plus a left click. The click
-    /// is counted only as "a click happened" (to start the output ahead of the next key); its
+    /// What the tap hears: key presses, releases and modifier changes, the top row's media keys, and a left
+    /// click. The click is counted only as "a click happened" (to start the output ahead of the next key); its
     /// position and target are never read. Scrolls and every other event are not heard.
     static let eventMask: CGEventMask = CGEventMask(
         (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
-            | (1 << CGEventType.leftMouseDown.rawValue))
+            | (1 << CGEventType.leftMouseDown.rawValue) | (1 << mediaKeyEvent))
 
-    private let log = Logger(subsystem: "info.gabrimatic.switchtone", category: "keys")
+    private let log = AppFacts.log("keys")
     private let onStrike: @Sendable (Strike) -> Void
-    private let onShortcut: @Sendable () -> Void
     /// Called (off the tap thread's key path) when macOS switched the tap off
     /// because the permission was revoked.
     private let onRevoked: @Sendable () -> Void
@@ -91,7 +88,6 @@ final class KeyListener: @unchecked Sendable {
     private var runLoop: CFRunLoop?
 
     // Tap thread only.
-    private var lastFlags: UInt64 = 0
     private var dynamics = TypingDynamics()
     /// Host time of each key's press, by key code (0: not down). A fixed table,
     /// so the key path never allocates.
@@ -119,16 +115,17 @@ final class KeyListener: @unchecked Sendable {
     private let delayHistogram: [Bucket] = (0..<KeyListener.delayBuckets).map { _ in Bucket() }
 
     init(gate: @escaping @Sendable () -> Gate, onStrike: @escaping @Sendable (Strike) -> Void,
-         onShortcut: @escaping @Sendable () -> Void, onActivity: @escaping @Sendable () -> Void = {},
-         onRevoked: @escaping @Sendable () -> Void = {}) {
+         onActivity: @escaping @Sendable () -> Void = {}, onRevoked: @escaping @Sendable () -> Void = {}) {
         self.onActivity = onActivity
         self.onRevoked = onRevoked
         self.gate = gate
         self.onStrike = onStrike
-        self.onShortcut = onShortcut
     }
 
     var isRunning: Bool { tap != nil }
+
+    /// Key events the tap has received.
+    var heard: Int { received.load(ordering: .relaxed) }
 
     var counters: Counters {
         let (median, p95) = delayPercentiles()
@@ -177,12 +174,10 @@ final class KeyListener: @unchecked Sendable {
             return false
         }
         tap = port
-        let flags = CGEventSource.flagsState(.combinedSessionState).rawValue
         let ready = DispatchSemaphore(value: 0)
         nonisolated(unsafe) let box = port
         let thread = Thread { [weak self] in
             guard let self, let source = CFMachPortCreateRunLoopSource(nil, box, 0) else { ready.signal(); return }
-            self.lastFlags = flags
             for i in 0..<self.pressedAt.count { self.pressedAt[i] = 0 }
             let loop = CFRunLoopGetCurrent()
             self.runLoop = loop
@@ -237,33 +232,24 @@ final class KeyListener: @unchecked Sendable {
             onActivity()
             return
         default:
-            return
+            guard type.rawValue == Self.mediaKeyEvent else { return }
         }
+        guard let key = Self.key(of: event, type: type) else { return }
         let host = HostClock.now
         let afterQuiet = lastEventHost == 0 || HostClock.seconds(ticks: host &- lastEventHost) >= Self.quietSeconds
         lastEventHost = host
         measure(event.timestamp, afterQuiet: afterQuiet)
-
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        var down = type == .keyDown
-        if type == .flagsChanged {
-            let flags = event.flags.rawValue
-            defer { lastFlags = flags }
-            guard let bit = ModifierBits.mask(forKeyCode: keyCode) else { return }
-            // Caps lock reports its lock state, not the key position: every
-            // change is a physical press, so play the press.
-            down = keyCode == 57 ? true : (flags & bit) != 0
-        }
         received.add(1, ordering: .relaxed)
+        let keyCode = key.code, down = key.down
 
-        if type == .keyDown || type == .keyUp, Self.isShortcut(keyCode: keyCode, flags: event.flags) {
-            if type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { onShortcut() }
+        // The app's own shortcut is not typing.
+        if Shortcut.matches(keyCode: keyCode, flags: event.flags) {
             pressedAt[Self.slot(keyCode)] = 0
             return
         }
 
-        // Holding a key repeats keyDown; a real switch only bottoms out once.
-        if type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
+        // Holding a key repeats its press; a real switch only bottoms out once.
+        if key.repeating {
             skippedRepeat.add(1, ordering: .relaxed)
             return
         }
@@ -302,6 +288,26 @@ final class KeyListener: @unchecked Sendable {
         }
         played.add(1, ordering: .relaxed)
         onStrike(strike)
+    }
+
+    /// Which key an event is about, where it sits, and whether it went down. Nil for an event that is no key.
+    private static func key(of event: CGEvent, type: CGEventType) -> (code: Int64, down: Bool, repeating: Bool)? {
+        switch type {
+        case .keyDown, .keyUp:
+            guard let code = KeyLayout.physical(event.getIntegerValueField(.keyboardEventKeycode)) else { return nil }
+            return (code, type == .keyDown, type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
+        case .flagsChanged:
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            guard let bit = ModifierBits.mask(forKeyCode: code) else { return nil }
+            // Caps lock reports its lock state, not the key position: every change is a physical press, so
+            // play the press.
+            return (code, code == 57 || event.flags.rawValue & bit != 0, false)
+        default:
+            guard let subtypeField, let dataField, event.getIntegerValueField(subtypeField) == mediaKeySubtype else { return nil }
+            let data = event.getIntegerValueField(dataField)
+            guard let code = KeyLayout.physical(mediaKey: (data >> 16) & 0xFFFF) else { return nil }
+            return (code, (data >> 8) & 0xFF == 0xA, data & 1 != 0)
+        }
     }
 
     private static func slot(_ keyCode: Int64) -> Int { Int(truncatingIfNeeded: keyCode) & (slotCount - 1) }

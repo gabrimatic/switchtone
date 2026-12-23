@@ -18,7 +18,7 @@ enum ProfileOption: String, AppEnum {
 /// Off do the same and read better there.
 struct SetSwitchtoneSoundsIntent: AppIntent {
     static let title: LocalizedStringResource = "Set Switchtone Sounds"
-    static let description = IntentDescription("Turns Switchtone's keyboard sounds on or off.")
+    static let description = IntentDescription("Turns Switchtone’s keyboard sounds on or off.")
     static let isDiscoverable = false
 
     @Parameter(title: "On", default: true)
@@ -40,7 +40,7 @@ struct SetSwitchtoneSoundsIntent: AppIntent {
 /// never turns the sounds on.
 struct MuteSwitchtoneIntent: AppIntent {
     static let title: LocalizedStringResource = "Turn Switchtone Sounds Off"
-    static let description = IntentDescription("Turns Switchtone's keyboard sounds off.")
+    static let description = IntentDescription("Turns Switchtone’s keyboard sounds off.")
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
@@ -53,7 +53,7 @@ struct MuteSwitchtoneIntent: AppIntent {
 /// Unmutes Switchtone: the sounds go on, whatever they were.
 struct UnmuteSwitchtoneIntent: AppIntent {
     static let title: LocalizedStringResource = "Turn Switchtone Sounds On"
-    static let description = IntentDescription("Turns Switchtone's keyboard sounds on.")
+    static let description = IntentDescription("Turns Switchtone’s keyboard sounds on.")
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {

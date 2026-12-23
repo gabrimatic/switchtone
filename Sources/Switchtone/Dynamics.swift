@@ -223,10 +223,12 @@ enum StereoStage {
     private static let speakerTable = table(.speakers)
     private static let plainTable = table(.plain)
 
+    private static let middlePlacement = placement(column: KeyLayout.center.column, row: KeyLayout.center.row, kind: .plain)
+
     /// Lock-free, allocates nothing.
     static func lookup(_ code: Int64, kind: Kind) -> Placement {
-        let index = Int(code & 127)
-        return kind == .speakers ? speakerTable[index] : plainTable[index]
+        guard (0..<128).contains(code) else { return middlePlacement }
+        return kind == .speakers ? speakerTable[Int(code)] : plainTable[Int(code)]
     }
 }
 

@@ -1,3 +1,4 @@
+import AudioToolbox
 import CoreAudio
 import Foundation
 import os
@@ -39,7 +40,7 @@ struct AudioRoute: Equatable, Sendable {
         guard let device = defaultOutputDevice() else { return .none }
         let transport: UInt32 = property(device, kAudioDevicePropertyTransportType) ?? 0
         let source: UInt32? = property(device, kAudioDevicePropertyDataSource, scope: kAudioDevicePropertyScopeOutput)
-        let name = deviceName(device) ?? "Output"
+        let name = string(device, kAudioObjectPropertyName) ?? "Output"
         return AudioRoute(name: name, kind: classify(transport: transport, dataSource: source, name: name))
     }
 
@@ -60,13 +61,22 @@ struct AudioRoute: Equatable, Sendable {
         return pointer.load(as: T.self)
     }
 
-    private static func deviceName(_ device: AudioObjectID) -> String? {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName, mScope: kAudioObjectPropertyScopeGlobal,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var name: Unmanaged<CFString>?
+    static func string(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var value: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name) == noErr, let name else { return nil }
-        return name.takeRetainedValue() as String
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr, let value else { return nil }
+        return value.takeRetainedValue() as String
+    }
+
+    /// The device's output volume, from 0 to 1, as the volume keys move it.
+    static let volumeSelector = kAudioHardwareServiceDeviceProperty_VirtualMainVolume
+
+    /// Whether the output is muted or turned all the way down. A device without either control is not.
+    static func isMuted(_ device: AudioObjectID) -> Bool {
+        let mute: UInt32? = property(device, kAudioDevicePropertyMute, scope: kAudioObjectPropertyScopeOutput)
+        let volume: Float32? = property(device, volumeSelector, scope: kAudioObjectPropertyScopeOutput)
+        return mute == 1 || volume.map { $0 <= 0 } ?? false
     }
 }
 
@@ -107,66 +117,62 @@ struct OutputPath: Equatable, Sendable {
     }
 }
 
-/// Watches the default output device and, on the current device, its data
-/// source (the headphone jack switches source without changing device).
+/// Watches the default output device and, on the current device, its data source (the headphone jack
+/// switches source without changing device), its mute switch and its volume.
 final class AudioRouteMonitor: @unchecked Sendable {
     private let queue: DispatchQueue
     private let onChange: @Sendable (AudioRoute) -> Void
-    private let log = Logger(subsystem: "info.gabrimatic.switchtone", category: "route")
+    private let onMute: @Sendable (Bool) -> Void
+    private let log = AppFacts.log("route")
     // Touched only on `queue`.
+    private var defaultListener: AudioListener?
     private var watchedDevice: AudioObjectID?
-    private var defaultListener: AudioObjectPropertyListenerBlock?
-    private var sourceListener: AudioObjectPropertyListenerBlock?
+    private var deviceListeners: [AudioListener] = []
     private var last: AudioRoute?
+    private var muted = false
 
-    init(queue: DispatchQueue, onChange: @escaping @Sendable (AudioRoute) -> Void) {
+    init(queue: DispatchQueue, onChange: @escaping @Sendable (AudioRoute) -> Void, onMute: @escaping @Sendable (Bool) -> Void) {
         self.queue = queue
         self.onChange = onChange
+        self.onMute = onMute
     }
 
     func start() {
         queue.async { [self] in
-            var address = Self.defaultDeviceAddress
-            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.refresh() }
-            if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, block) == noErr {
-                defaultListener = block
+            defaultListener = AudioListener(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, queue: queue) { [weak self] in
+                self?.refresh()
             }
             refresh()
         }
-    }
-
-    private static var defaultDeviceAddress: AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal,
-                                   mElement: kAudioObjectPropertyElementMain)
-    }
-
-    private static var dataSourceAddress: AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDataSource, mScope: kAudioDevicePropertyScopeOutput,
-                                   mElement: kAudioObjectPropertyElementMain)
     }
 
     /// Runs on `queue`.
     private func refresh() {
         let device = AudioRoute.defaultOutputDevice()
         if device != watchedDevice {
-            if let old = watchedDevice, let block = sourceListener {
-                var address = Self.dataSourceAddress
-                AudioObjectRemovePropertyListenerBlock(old, &address, queue, block)
-            }
-            sourceListener = nil
             watchedDevice = device
-            if let device {
-                var address = Self.dataSourceAddress
-                if AudioObjectHasProperty(device, &address) {
-                    let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.refresh() }
-                    if AudioObjectAddPropertyListenerBlock(device, &address, queue, block) == noErr { sourceListener = block }
+            deviceListeners = device.map { device in
+                let output = kAudioObjectPropertyScopeOutput
+                let source = AudioListener(device, kAudioDevicePropertyDataSource, scope: output, queue: queue) { [weak self] in self?.refresh() }
+                let levels = [kAudioDevicePropertyMute, AudioRoute.volumeSelector].map {
+                    AudioListener(device, $0, scope: output, queue: queue) { [weak self] in self?.readMute() }
                 }
-            }
+                return ([source] + levels).compactMap { $0 }
+            } ?? []
         }
+        readMute()
         let route = AudioRoute.current()
         guard route != last else { return }
         last = route
         log.info("output route: \(route.kind.rawValue, privacy: .public)")
         onChange(route)
+    }
+
+    /// Runs on `queue`.
+    private func readMute() {
+        let now = watchedDevice.map(AudioRoute.isMuted) ?? false
+        guard now != muted else { return }
+        muted = now
+        onMute(now)
     }
 }

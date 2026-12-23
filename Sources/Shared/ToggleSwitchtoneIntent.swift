@@ -16,7 +16,7 @@ struct ToggleSwitchtoneIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         #if SWITCHTONE_APP
         guard let controller = AppController.shared else { return .result(dialog: "Open Switchtone first.") }
-        controller.toggleEnabled()
+        controller.setEnabled(!controller.model.enabled)
         return .result(dialog: controller.model.enabled ? "Switchtone is on." : "Switchtone is off.")
         #else
         // Unreachable: the system runs this intent in the app. If it ever lands here, change nothing.

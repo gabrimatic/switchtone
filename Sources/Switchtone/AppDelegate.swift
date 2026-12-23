@@ -1,239 +1,121 @@
-import Darwin
 import AppKit
 import SwiftUI
 
-/// The menu bar item and its panel, and the app's windows. Click opens the panel; Option-click
-/// switches the sounds on or off without opening it. Opening the app again shows its Settings window,
-/// so everything stays reachable when the menu bar symbol is hidden.
+/// The menu bar icon with its panel, and what the shared windows and menus say about Switchtone.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let log = AppFacts.log("app")
     private let controller = AppController()
-    private var statusItem: NSStatusItem?
-    private let popover = NSPopover()
-    private lazy var windows = WindowCoordinator(controller: controller)
-    /// Stands in for the symbol when it is not on screen (see `openPanel`).
-    private var anchorWindow: NSWindow?
-    /// The app that was in front when the panel opened; it gets the keyboard back on close.
-    private var previousApp: NSRunningApplication?
-    /// A plain `kill` (SIGTERM) skips `applicationWillTerminate`; this turns it into a normal quit,
-    /// so the Control Center switch is told Switchtone is gone.
-    private var terminationSignal: DispatchSourceSignal?
+    private var panel: PanelController?
     private var diagnosticsSignal: DispatchSourceSignal?
+    private var launched = false
+
+    private var model: AppModel { controller.model }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Launch leaves freed heap behind; hand it back once everything has settled.
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(6))
-            malloc_zone_pressure_relief(nil, 0)
-        }
-        AppController.shared = controller
-        // The typeface every surface the app draws itself uses; without it the system font stands in.
-        if !PlexFont.register(resources: Bundle.main.resourceURL) { Logger.app.error("IBM Plex Sans did not register; drawing with the system font") }
-
-        signal(SIGTERM, SIG_IGN)
-        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        term.setEventHandler { MainActor.assumeIsolated { NSApp.terminate(nil) } }
-        term.resume()
-        terminationSignal = term
-
-        // The panel's SwiftUI view is built on first open, not at launch.
-        popover.behavior = .transient
-        popover.animates = true
-        popover.delegate = self
-
+        if Relocate.offerIfNeeded() { return }
+        launched = true
+        Shell.start(self, access: [
+            .inputMonitoring("To hear when a key goes down and up. Never what you type, and nothing is kept."),
+        ])
         controller.onStateChange = { [weak self] in self?.updateIcon() }
         controller.onMenuBarIconChange = { [weak self] in self?.applyMenuBarIcon() }
+        controller.onNeedsAccess = { [weak self] in self?.showAccess() }
+        AccessCenter.shared.onChange = { [weak self] in self?.controller.accessChanged() }
+        AppWindows.shared.onChange = { [weak self] open in self?.controller.surface(.window, isOpen: open) }
         controller.launch()
-        // Only after the settings are read: with "Show menu bar icon" off the item is never created, so
-        // it never takes room in a crowded menu bar, not even for a moment.
+        // Only after the settings are read: with "Show menu bar icon" off the item is never created, so it
+        // never takes room in a crowded menu bar, not even for a moment.
         applyMenuBarIcon()
-
-        controller.onShowSettings = { [weak self] in
-            guard let self else { return }
-            if self.popover.isShown { self.popover.performClose(nil) }
-            self.windows.showSettings()
-        }
-        let menuActions = MainMenu.Actions(about: #selector(showAbout), settings: #selector(showSettings), help: #selector(showHelp), target: self)
-        MainMenu.install(actions: menuActions)
-        // A brand-new install opens the welcome window; every other launch stays in the background.
-        if controller.model.onboardingPending { windows.showOnboarding() }
+        Shell.showAtLaunch()
 
         // SIGUSR1 writes the key counters to the log (no timer, nothing runs until the signal comes).
         signal(SIGUSR1, SIG_IGN)
-        let usr1 = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
-        usr1.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.controller.logDiagnostics() } }
-        usr1.resume()
-        diagnosticsSignal = usr1
+        let source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.controller.logDiagnostics() } }
+        source.resume()
+        diagnosticsSignal = source
     }
 
-    /// Opening Switchtone again (Finder, `open`, Spotlight) shows its window: the welcome window
-    /// until it is finished, then Settings. The menu bar symbol may be hidden by the person (System
-    /// Settings > Menu Bar), so nothing may depend on it.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if popover.isShown { popover.performClose(nil) }
-        windows.showForReopen()
+        panel?.close()
+        Shell.reopen()
         return false
     }
 
-    /// Shows or removes the menu bar item to match "Show menu bar icon". Without it the app works the
-    /// same: opening it again shows Settings, which holds every control.
-    private func applyMenuBarIcon() {
-        if controller.model.showMenuBarIcon {
-            guard statusItem == nil else { return }
-            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-            item.behavior = .terminationOnRemoval
-            if let button = item.button {
-                button.target = self
-                button.action = #selector(statusItemClicked(_:))
-                button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-                button.setAccessibilityLabel("Switchtone")
-            }
-            statusItem = item
-            updateIcon()
-            logMenuBarItem(after: 1)
-        } else {
-            if popover.isShown { popover.performClose(nil) }
-            if let item = statusItem {
-                // Removing it here is not the person dragging it out of the bar: the app keeps running.
-                item.behavior = []
-                NSStatusBar.system.removeStatusItem(item)
-                statusItem = nil
-            }
-            Logger.app.info("menu bar symbol: off in Settings, no status item")
-        }
-    }
-
-    @objc private func showSettings() { windows.showSettings() }
-    @objc private func showAbout() { windows.showAbout() }
-
-    /// Help is the About page: what Switchtone does and how to use it.
-    @objc private func showHelp() { windows.showSettings(tab: .about) }
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
-        Logger.app.info("quitting: \(self.controller.diagnostics, privacy: .public)")
+        guard launched else { return }
+        log.info("quitting: \(self.controller.diagnostics, privacy: .public)")
         // Not running: the Control Center switch must not keep claiming the sounds are on.
         controller.publishNotRunning()
     }
 
-    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
-        if let event = NSApp.currentEvent, event.modifierFlags.contains(.option), event.type == .leftMouseUp {
-            controller.toggleEnabled()
-            Haptics.perform(.generic)
-            return
-        }
-        togglePanel(sender)
+    /// Where the permission is allowed: the welcome window until it is finished, Settings after that.
+    private func showAccess() {
+        panel?.close()
+        if onboardingDone { SettingsWindow.shared.show(page: SettingsPage.permissionsID) } else { WelcomeWindow.shared.show() }
     }
 
-    private func togglePanel(_ sender: NSStatusBarButton) {
-        if popover.isShown { popover.performClose(nil) } else { openPanel() }
-    }
+    // MARK: Menu bar icon
 
-    /// Opens the panel under the menu bar symbol, or under the top right corner of the main
-    /// screen when the symbol is not on screen.
-    private func openPanel() {
-        controller.panelWillOpen()
-        if popover.contentViewController == nil {
-            let hosting = NSHostingController(rootView: PanelView(model: controller.model))
-            hosting.sizingOptions = .preferredContentSize
-            popover.contentViewController = hosting
-        }
-        // Switchtone becomes the active app while its panel is open, as a menu bar
-        // extra does: the panel's window is then truly key, so its controls
-        // draw active, Tab moves between them, Escape closes and Command-Q quits.
-        let front = NSWorkspace.shared.frontmostApplication
-        previousApp = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : front
-        NSApp.activate()
-        if let button = statusItem?.button, symbolIsOnScreen(button) {
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            button.highlight(true)
-        } else if let anchor = fallbackAnchor() {
-            popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
-        }
-        popover.contentViewController?.view.window?.makeKey()
-    }
-
-    /// Whether the symbol sits in a menu bar. A status item the system has not placed keeps a
-    /// window at the screen's bottom left corner; one that is hidden by a menu bar manager sits far
-    /// off the sides. The strip counts one menu bar tall, and a little more above the screen for a
-    /// bar that auto-hides.
-    private func symbolIsOnScreen(_ button: NSStatusBarButton) -> Bool {
-        guard let window = button.window, window.isVisible, window.frame.width > 1 else { return false }
-        return NSScreen.screens.contains { screen in
-            let strip = NSRect(x: screen.frame.minX, y: screen.frame.maxY - 60, width: screen.frame.width, height: 120)
-            return strip.contains(NSPoint(x: window.frame.midX, y: window.frame.midY))
-        }
-    }
-
-    /// A one-point view under the menu bar at the top right of the main screen (the side the symbol lives on).
-    private func fallbackAnchor() -> NSView? {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return nil }
-        let frame = NSRect(x: screen.visibleFrame.maxX - 60, y: screen.visibleFrame.maxY - 1, width: 1, height: 1)
-        let window = anchorWindow ?? {
-            let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            window.hasShadow = false
-            window.ignoresMouseEvents = true
-            window.level = .statusBar
-            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-            window.isReleasedWhenClosed = false
-            anchorWindow = window
-            return window
-        }()
-        window.setFrame(frame, display: false)
-        window.orderFrontRegardless()
-        return window.contentView
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        // The panel's SwiftUI tree goes with it; it is built again in a moment when it next opens.
-        popover.contentViewController = nil
-        // SwiftUI finishes tearing the tree down over the next moments.
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(3))
-            malloc_zone_pressure_relief(nil, 0)
-        }
-        statusItem?.button?.highlight(false)
-        anchorWindow?.orderOut(nil)
-        controller.panelDidClose()
-        // Closed with Escape, the symbol or a choice: hand the keyboard back.
-        // Closed by clicking another app: that app is already in front.
-        if NSApp.isActive, let previous = previousApp, !previous.isTerminated {
-            NSApp.yieldActivation(to: previous)
-            previous.activate()
-        }
-        previousApp = nil
-    }
-
-    /// Writes where the symbol ended up, so a missing one can be told from a hidden one in the log.
-    private func logMenuBarItem(after seconds: Double) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-            guard let self, let item = self.statusItem else { return }
-            let frame = item.button?.window?.frame ?? .zero
-            let onScreen = item.button.map(self.symbolIsOnScreen) ?? false
-            Logger.app.info("menu bar symbol: visible=\(item.isVisible, privacy: .public) onScreen=\(onScreen, privacy: .public) x=\(Int(frame.minX), privacy: .public) y=\(Int(frame.minY), privacy: .public) width=\(Int(frame.width), privacy: .public)")
+    /// Shows or removes the icon to match "Show menu bar icon". Everything it offers is also in Settings.
+    private func applyMenuBarIcon() {
+        if model.showMenuBarIcon {
+            guard panel == nil else { return }
+            panel = PanelController(controller: controller)
+            updateIcon()
+        } else {
+            panel?.remove()
+            panel = nil
+            log.info("menu bar icon: off in Settings")
         }
     }
 
     private func updateIcon() {
-        guard let button = statusItem?.button else { return }
-        let model = controller.model
-        let attention = model.permission != .granted || model.engine.problem != nil || model.profileProblem != nil
-        let state: StatusIcon.State = attention ? .attention : (model.audible ? .on : .off)
+        guard let button = panel?.button else { return }
+        let state: StatusIcon.State = model.needsAttention ? .attention : (model.audible ? .sounding : .quiet)
         button.image = StatusIcon.image(state)
-        button.appearsDisabled = state == .off
-        button.toolTip = switch state {
-        case .attention: model.permission != .granted ? "Switchtone needs Input Monitoring" : "Switchtone can't play sound"
-        case .on: "Switchtone is on. Option-click to turn it off."
-        case .off:
-            if model.focusMuted { "Switchtone is muted by your Focus" }
-            else if model.enabled && model.volumeMuted { "Switchtone's volume is at zero" }
-            else { "Switchtone is off. Option-click to turn it on." }
-        }
+        button.appearsDisabled = state == .quiet
+        button.toolTip = "Switchtone: \(model.stateLine)"
+        button.setAccessibilityLabel("Switchtone")
+        button.setAccessibilityValue(model.stateLine)
+    }
+
+    /// The Dock icon shows while a window is open, and offers the same switch.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        menu.addItem(ActionItem("Pause Switchtone", on: !model.enabled) { [controller] in controller.setEnabled(!controller.model.enabled) })
+        return menu
     }
 }
 
-import os
-extension Logger {
-    static let app = Logger(subsystem: "info.gabrimatic.switchtone", category: "app")
+extension AppDelegate: ShellHost {
+    var tagline: String { "Mechanical keyboard sounds for every key you press, in 3D." }
+    var welcomeLine: String { "Every key you press sounds like a mechanical keyboard, from the place where it sits." }
+    var welcomeScene: AnyView { AnyView(KeyboardScene()) }
+    var onboardingDone: Bool {
+        get { controller.settings.onboardingCompleted }
+        set { controller.settings.onboardingCompleted = newValue }
+    }
+    var pause: PauseSwitch? {
+        PauseSwitch(isOn: { [model] in !model.enabled }, toggle: { [controller] in controller.setEnabled(!controller.model.enabled) })
+    }
+
+    var tips: [Tip] {
+        [Tip(what: "Open the panel", how: "Click the menu bar icon"),
+         Tip(what: "Sounds on or off", how: "\(Shortcut.display) in any app, or Option-click the icon"),
+         Tip(what: "Hear a switch", how: "Rest the pointer on its card"),
+         Tip(what: "Switch and volume by key", how: "1, 2, 3 and ↑ ↓ in the open panel"),
+         Tip(what: "Hear where a key sits", how: "Click the keyboard in Settings > Sounds")]
+    }
+
+    var pages: [SettingsPage] {
+        let controller = controller
+        return [SettingsPage("sounds", "Sounds", symbol: "keyboard", isOn: { controller.model.enabled }) { SoundsPane(controller: controller) },
+                SettingsPage("general", "General", symbol: "gearshape", section: "") { GeneralPane(controller: controller) },
+                .permissions(note: "Switchtone learns which key moved, to pick its sound and its place. It never reads what you type, stores nothing about it and makes no network requests."),
+                .about]
+    }
 }

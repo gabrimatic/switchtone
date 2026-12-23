@@ -23,7 +23,10 @@ struct EngineStatus: Equatable, Sendable {
     var spatial = true
     var headTracking = false
     var economy = false
-    var problem: String?
+    /// The Mac's own output is muted or turned all the way down.
+    var systemMuted = false
+    /// The last start failed, because macOS has nothing to play on.
+    var noOutput = false
 }
 
 /// Plays keyboard samples in place with as little latency and idle cost as possible.
@@ -79,7 +82,7 @@ final class SoundEngine: @unchecked Sendable {
     private var stageNode: AVAudioSourceNode?
     /// The HRTF path's nodes, one per voice.
     private let voiceNodes: [AVAudioSourceNode]
-    private let log = Logger(subsystem: "info.gabrimatic.switchtone", category: "audio")
+    private let log = AppFacts.log("audio")
 
     /// Which voice to use next and which sample: the voice that finished (or
     /// will finish) first, and a deterministic random pick.
@@ -118,6 +121,7 @@ final class SoundEngine: @unchecked Sendable {
     let control = DispatchQueue(label: "info.gabrimatic.switchtone.audio", qos: .userInitiated)
     // Touched only on `control`.
     private var route = AudioRoute.none
+    private var systemMuted = false
     private var spatial = true
     private var headTracking = true
     private var economy = false { didSet { economyFlag.store(economy, ordering: .relaxed) } }
@@ -127,7 +131,9 @@ final class SoundEngine: @unchecked Sendable {
     private var hasStarted = false
     private var environmentConnected = false
     private var idleTimer: DispatchSourceTimer?
-    private var problem: String?
+    /// The output was asked for and not switched off since, so a failed start is worth another try.
+    private var wanted = false
+    private var noOutput = false
     private var routeMonitor: AudioRouteMonitor?
     private var observers: [NSObjectProtocol] = []
     private var pendingPreviews: [(strikes: [Strike], volume: Float, bank: SoundBank?)] = []
@@ -203,7 +209,8 @@ final class SoundEngine: @unchecked Sendable {
         }
         control.async { [self] in
             updateEconomy(apply: false)
-            let monitor = AudioRouteMonitor(queue: control) { [weak self] route in self?.routeChanged(route) }
+            let monitor = AudioRouteMonitor(queue: control, onChange: { [weak self] route in self?.routeChanged(route) },
+                                            onMute: { [weak self] muted in self?.systemMuteChanged(muted) })
             routeMonitor = monitor
             monitor.start()
         }
@@ -251,6 +258,8 @@ final class SoundEngine: @unchecked Sendable {
                 lostWaking.add(1, ordering: .relaxed)
             }
             startInBackground()
+            // The output finished starting between the two: its replay may have missed this strike.
+            if running.load(ordering: .acquiring) { control.async { [self] in replayWaking(ready: HostClock.now) } }
             return
         }
         schedule(strike, volume: volume, bank: bank, ring: mixer.keyRing, firstSlot: 0, pool: &keyPool)
@@ -271,7 +280,8 @@ final class SoundEngine: @unchecked Sendable {
         let length = StrikeMixer.voiceFrames(speed: strike.intensity, spread: pool.rng.float(in: 0.85...1.15))
         var voice = 0
         for i in 1..<pool.ends.count where pool.ends[i] < pool.ends[voice] { voice = i }
-        pool.ends[voice] = start &+ HostClock.ticks(seconds: min(Double(length) / SoundBank.rate, Double(sample.frames) / SoundBank.rate / Double(step)))
+        // The case under the key rings on after a short recording ends, so the voice is busy for its whole length.
+        pool.ends[voice] = start &+ HostClock.ticks(seconds: Double(length) / SoundBank.rate)
         let jitter = strike.down ? pool.rng.float(in: 0.86...1.0) : pool.rng.float(in: 0.8...1.0)
         lastPlay.store(now, ordering: .relaxed)
 
@@ -376,6 +386,7 @@ final class SoundEngine: @unchecked Sendable {
     /// it happens here and the tap thread never waits for it.
     private func startEngine() {
         defer { starting.store(false, ordering: .releasing) }
+        wanted = true
         guard !running.load(ordering: .acquiring) else { return }
         let began = HostClock.now
         do {
@@ -393,13 +404,13 @@ final class SoundEngine: @unchecked Sendable {
             pendingPreviews.removeAll()
             for p in previews { startPreview(p.strikes, volume: p.volume, bank: p.bank) }
             scheduleIdleCheck()
-            setProblem(nil)
+            setNoOutput(false)
             let path = OutputPath.current()
             log.info("audio engine started in \(Int(HostClock.seconds(ticks: ready &- began) * 1000)) ms, output path \(path?.description ?? "unknown", privacy: .public)")
         } catch {
             pendingPreviews.removeAll()
             lostWaking.add(wakeRing.discard(), ordering: .relaxed)
-            setProblem("No sound output is available. Switchtone tries again on the next key.")
+            setNoOutput(true)
             log.error("audio engine start failed: \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -452,16 +463,27 @@ final class SoundEngine: @unchecked Sendable {
     private func suspendIfIdle() {
         let last = lastPlay.load(ordering: .relaxed)
         guard running.load(ordering: .acquiring) else { return }
+        // The output can stop by itself without a word. The next key starts it again.
+        guard engine.isRunning else { return pause(reason: "stopped by the system") }
         let sinceKey = HostClock.seconds(ticks: HostClock.now &- last)
         guard IdlePolicy.shouldPause(sinceLastKey: sinceKey) else { return }
         pause(reason: "idle")
     }
 
-    /// Runs on `control`.
-    private func pause(reason: StaticString) {
+    /// Runs on `control`. Strikes that arrive from here on wait for the next start.
+    private func pause(reason: StaticString, fading: Bool = false) {
         running.store(false, ordering: .releasing)
         previewGeneration &+= 1
-        engine.pause()
+        if fading, engine.isRunning {
+            // What is still ringing fades out before the output stops, so switching off never clicks.
+            mixer.quiet()
+            control.asyncAfter(deadline: .now() + StrikeMixer.quietSeconds) { [weak self] in
+                guard let self, !self.running.load(ordering: .acquiring) else { return }
+                self.engine.pause()
+            }
+        } else {
+            engine.pause()
+        }
         idleTimer?.cancel()
         idleTimer = nil
         previewPool.ends = [UInt64](repeating: 0, count: Self.previewVoiceCount)
@@ -481,11 +503,12 @@ final class SoundEngine: @unchecked Sendable {
         }
     }
 
-    /// Stops all sound (Switchtone switched off or quitting).
+    /// Stops all sound: switched off, or muted for any reason.
     func stop() {
         control.async { [self] in
+            wanted = false
             guard running.load(ordering: .acquiring) else { return }
-            pause(reason: "off")
+            pause(reason: "off", fading: true)
         }
     }
 
@@ -511,21 +534,18 @@ final class SoundEngine: @unchecked Sendable {
         }
     }
 
-    /// Set the route and rendering synchronously.
-    func configureNow(route: AudioRoute, spatial: Bool, headTracking: Bool = false, economy: Bool = false) -> RenderPolicy.Choice? {
-        control.sync {
-            self.route = route
-            self.spatial = spatial
-            self.headTracking = headTracking
-            self.economy = economy
-            applyRendering(force: true)
-            return applied
-        }
-    }
-
     private func routeChanged(_ route: AudioRoute) {
         self.route = route
         applyRendering(force: false)
+        guard noOutput, route.kind != .none else { return }
+        // An output is back after a start that failed for want of one.
+        if wanted { startEngine() } else { setNoOutput(false) }
+    }
+
+    /// Runs on `control`.
+    private func systemMuteChanged(_ muted: Bool) {
+        systemMuted = muted
+        if hasStarted { publish() } else { publishPending() }
     }
 
     private func updateEconomy(apply: Bool = true) {
@@ -580,13 +600,13 @@ final class SoundEngine: @unchecked Sendable {
         guard let onStatus else { return }
         let headphones = route.kind == .headphones
         let status = EngineStatus(route: route, algorithm: "", spatial: spatial, headTracking: spatial && headphones && headTracking,
-                                  economy: economy, problem: problem)
+                                  economy: economy, systemMuted: systemMuted, noOutput: noOutput)
         DispatchQueue.main.async { onStatus(status) }
     }
 
-    private func setProblem(_ message: String?) {
-        guard message != problem else { return }
-        problem = message
+    private func setNoOutput(_ value: Bool) {
+        guard value != noOutput else { return }
+        noOutput = value
         publish()
     }
 
@@ -594,7 +614,7 @@ final class SoundEngine: @unchecked Sendable {
     private func publish() {
         guard let onStatus else { return }
         let status = EngineStatus(route: route, algorithm: applied?.label ?? "", spatial: spatial,
-                                  headTracking: applied?.headTracking ?? false, economy: economy, problem: problem)
+                                  headTracking: applied?.headTracking ?? false, economy: economy, systemMuted: systemMuted, noOutput: noOutput)
         DispatchQueue.main.async { onStatus(status) }
     }
 
