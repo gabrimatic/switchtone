@@ -116,9 +116,6 @@ struct KeyboardScene: View {
         }
 
         func draw(_ context: inout GraphicsContext, _ clock: SceneClock, strokes: [Stroke], pointed: Int64?, profile: Profile, spatial: Bool, silent: Bool) {
-            // SwiftUI keeps only the part of a canvas that is drawn on, and moves that part when the bars grow
-            // past it, which shows as a jump for one frame. A veil nobody can see keeps it whole.
-            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(clock.ground.opacity(0.01)))
             context.fill(plate, radius: 11, clock.tone(0.07))
             context.line(plate, radius: 11, clock.tone(0.18))
             for cap in KeyLayout.caps {

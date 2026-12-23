@@ -37,6 +37,8 @@ final class PanelController: NSObject {
     /// Takes the icon out of the menu bar.
     func remove() {
         close(animated: false)
+        // The menu bar's own word that the session is over may come after the icon is gone.
+        dismiss(animated: false)
         NSStatusBar.system.removeStatusItem(item)
     }
 

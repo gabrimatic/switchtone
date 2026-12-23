@@ -22,6 +22,9 @@ struct LoopScene: View {
     var body: some View {
         TimelineView(.animation(paused: reduceMotion || windowState == .inactive)) { timeline in
             Canvas { context, size in
+                // SwiftUI keeps only the part of a canvas that is drawn on, and can place it a few points off for
+                // a frame when the drawing grows past it. Painting all of it first, unseen, holds it still.
+                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Look.ground.opacity(0.01)))
                 let elapsed = timeline.date.timeIntervalSince(start).truncatingRemainder(dividingBy: duration)
                 draw(&context, size, SceneClock(time: reduceMotion ? still : elapsed, dark: scheme == .dark))
             }
