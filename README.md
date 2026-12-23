@@ -14,7 +14,7 @@ Switchtone is a free, native menu bar app for anyone who wants the sound of a me
 [Website](https://gabrimatic.github.io/switchtone/) · [Download](https://github.com/gabrimatic/switchtone/releases/latest) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 <p align="center">
-  <img src="assets/hero.png" width="860" alt="A drawn keyboard with one key lit on the left and one on the right, sound waves coming from each, and the three switch profiles Linear, Tactile and Clicky">
+  <img src="assets/hero.png" width="860" alt="Switchtone's Settings with a drawn keyboard, one key down and its sound rising above it, and the panel with the Linear, Tactile and Clicky switches">
 </p>
 
 ## Install
