@@ -11,9 +11,9 @@
 
 | Permission | Why | Scope |
 |------------|-----|-------|
-| **Input Monitoring** | Hear key presses and releases to play their sounds | A listen-only event tap: key down, key up, modifiers, and left clicks (counted as a signal to warm up the audio output; position and target are never read) |
+| **Input Monitoring** | Hear key presses and releases to play their sounds | A listen-only event tap: key down, key up, modifiers, the top row's media keys, and left clicks (counted as a signal to warm up the audio output; position and target are never read) |
 
-No other permission is requested. Switchtone does not use the microphone, camera, screen, Accessibility, location, or the network. **Launch at login** uses macOS Login Items through `SMAppService`.
+No other permission is requested. With **Mute while the microphone is on**, Switchtone reads from Core Audio whether any app is recording. That needs no permission and opens no microphone. Switchtone does not use the microphone, camera, screen, Accessibility, location, or the network. **Launch at login** uses macOS Login Items through `SMAppService`.
 
 ## Stored Data
 
@@ -32,17 +32,19 @@ Delete both to reset everything (see the Uninstall section of the README).
 | Sound samples | Trusted | CC0 and MIT recordings processed by `scripts/make-sounds.swift`, committed to the repository |
 | Apple frameworks | System | AVFoundation, CoreGraphics, SwiftUI, AppIntents, WidgetKit |
 | MultitouchSupport | System, private | Loaded with `dlopen` from its fixed path under `/System/Library/PrivateFrameworks` for the trackpad tick. The app receives no touch data from it, only opens the actuator and fires it |
+| TCC.framework | System, private | Loaded with `dlopen` from its fixed path, only to read the state of Switchtone's own permission. The public check is the fallback |
 | Defaults domain | Local input | Read as plain values; invalid values are replaced with defaults |
-| Release downloads | Ad hoc signed | Not notarized; checksums are in `SHA256SUMS.txt` on each release page, and `install.sh` verifies them |
+| Release downloads | Signed with the project's own certificate | Self-signed and not notarized. Checksums are in `SHA256SUMS.txt` on each release page, and `install.sh` verifies both |
 
 ## Verifying a Download
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 codesign --verify --strict --verbose=2 /Applications/Switchtone.app
+codesign --verify -R='identifier "info.gabrimatic.switchtone" and certificate leaf = H"af886396ab83ddd65e76624977d031066311e58b"' /Applications/Switchtone.app
 ```
 
-`install.sh` runs the same checks before it installs anything.
+The last line passes only for a build signed with this project's release certificate, which every release from 1.1.0 on carries. `install.sh` runs the same checks before it installs anything.
 
 ## Supported Versions
 

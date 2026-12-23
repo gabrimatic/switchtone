@@ -73,22 +73,22 @@ footer a{text-underline-offset:3px}
 <p class="lead">A recorded press when a key goes down and a release when it comes back up, in every app. Every key rings on its own, and they overlap the way they do on a real board.</p>
 <div class="grid">
 <article><h3>Three switch profiles</h3><p>Linear, Tactile and Clicky, cut from lossless recordings.</p></article>
-<article><h3>3D sound</h3><p>Every key sounds from its own place on the keyboard, and head tracking follows you on supported AirPods.</p></article>
+<article><h3>3D sound</h3><p>Every key sounds from its own place on the keyboard, the media keys included, and head tracking follows you on supported AirPods.</p></article>
 <article><h3>Plays like a real board</h3><p>Speed changes the touch, big keys have a stabilizer rattle, and a held key stays silent.</p></article>
 <article><h3>Fast</h3><p>About 3 ms from the key event to the sound leaving Switchtone.</p></article>
 <article><h3>Quiet at rest</h3><p>After a minute without a key the audio output pauses and the Mac can sleep.</p></article>
-<article><h3>Mute for passwords</h3><p>Every sound is skipped while macOS secure keyboard entry is on.</p></article>
+<article><h3>Quiet when it should be</h3><p>Silent in password fields, with a Focus you choose, and, if you like, while the microphone is on.</p></article>
 </div>
 </section>
 <section>
 <h2>Install</h2>
 <p class="lead">Free and open source, for macOS 26 or later on Apple silicon.</p>
 <pre><code>curl -fsSL https://raw.githubusercontent.com/gabrimatic/switchtone/main/install.sh | bash</code></pre>
-<p class="note">It checks the download's SHA-256 before it installs anything. Or <a href="https://github.com/gabrimatic/switchtone/releases/latest">download the disk image</a> and see <a href="https://github.com/gabrimatic/switchtone#first-open">First Open</a>: release builds are signed ad hoc, not notarized.</p>
+<p class="note">It checks the download's SHA-256 before it installs anything. Or <a href="https://github.com/gabrimatic/switchtone/releases/latest">download the disk image</a> and see <a href="https://github.com/gabrimatic/switchtone#first-open">First Open</a>: releases carry the project's own signature, not Apple's, so macOS asks you to confirm the first open. Updates keep their permission.</p>
 </section>
 <section>
 <h2>Privacy</h2>
-<p class="lead">Switchtone reads which key went down or up, never the characters. It has no network access, stores no typing data and needs one permission: Input Monitoring.</p>
+<p class="lead">Switchtone reads which key went down or up, never the characters. It has no network access, stores no typing data and needs one permission, Input Monitoring. Its welcome window shows how to allow it.</p>
 </section>
 </main>
 <footer>

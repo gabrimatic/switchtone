@@ -14,18 +14,19 @@ cd switchtone
 
 Switchtone has no Xcode project and no package dependencies: `build.sh` compiles with `swiftc`.
 
-Builds are signed ad hoc, so macOS can ask for permissions again after a rebuild. To keep your grants, create a self-signed code signing certificate and build with `SWITCHTONE_SIGN_IDENTITY="My Local Signing" ./build.sh --install`.
+Your own builds are signed ad hoc, so macOS can ask for the permission again after a rebuild. To keep your grants, create a self-signed code signing certificate and build with `SWITCHTONE_SIGN_IDENTITY="My Local Signing" ./build.sh --install`.
 
 ## Project Structure
 
 ```
 switchtone/
 ├── .github/                 # Issue and PR templates
-├── Sources/Switchtone/      # The app: key tap, sound engine, 3D scene, panel, windows, intents
+├── Sources/Switchtone/      # The app: key tap, sound engine, 3D scene, panel, settings, intents
+├── Sources/Kit/             # Windows, permissions, menus, launch and icon code, the same in every app of this family
 ├── Sources/Shared/          # Code shared with the Control Center extension
 ├── Extensions/SwitchtoneControls/  # The Control Center control
 ├── Resources/               # Info.plist, the sound samples and their notice, typeface
-├── scripts/                 # package.sh, make-sounds.swift, make-icon.swift
+├── scripts/                 # package.sh, make-sounds.swift, make-icon.swift, dmg-background.swift
 ├── docs/                    # SPEC.md, PLATFORM.md, DESIGN.md, the website
 ├── assets/                  # README images
 ├── build.sh                 # Build and install
@@ -43,6 +44,7 @@ switchtone/
 
 - Swift 6 with strict concurrency; keep the build free of new warnings.
 - Follow [docs/DESIGN.md](docs/DESIGN.md): the ink, ice and accent palette, IBM Plex Sans, SF Symbols as plain line icons, no gradients. Glass only on things you click, and never stacked on glass.
+- `Sources/Kit` is shared by several apps. Keep app-specific code out of it.
 - The key-event path takes no locks and does no allocation. Read section 3 of [docs/SPEC.md](docs/SPEC.md) before you touch it.
 - Switchtone never reads or logs what is typed, only which key went down or up. Keep it that way.
 - Sound files come only from CC0 or MIT sources, with the source recorded in the README and any licence notice in `Resources/Sounds/NOTICE.txt`.
@@ -73,10 +75,10 @@ Include:
 ## Releases
 
 1. Set `CFBundleShortVersionString` and raise `CFBundleVersion` in `Resources/Info.plist` and `Extensions/SwitchtoneControls/Info.plist`.
-2. Run `scripts/package.sh` and look at `dist/`. It builds from a clean tree, signs ad hoc, writes `Switchtone-X.Y.Z.zip`, `Switchtone-X.Y.Z.dmg` and `SHA256SUMS.txt`, and checks what it wrote.
+2. Run `scripts/package.sh` and look at `dist/`. It builds from a clean tree, signs with the release certificate, lays out the disk image, writes `Switchtone-X.Y.Z.zip`, `Switchtone-X.Y.Z.dmg` and `SHA256SUMS.txt`, and checks what it wrote.
 3. Tag `vX.Y.Z`, push the tag, and attach the three files to a GitHub release of that tag.
 
-Do not add a signing identity or credentials to the repository.
+The release certificate lives only in the maintainer's keychain. Do not add a signing identity or credentials to the repository.
 
 ## Security
 

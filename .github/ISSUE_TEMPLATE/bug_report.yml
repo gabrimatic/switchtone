@@ -44,8 +44,8 @@ body:
     id: version
     attributes:
       label: Switchtone version
-      description: Shown in the About window.
-      placeholder: "1.0.0"
+      description: Shown in Settings > About.
+      placeholder: "1.1.0"
     validations:
       required: true
 
@@ -54,7 +54,7 @@ body:
     attributes:
       label: macOS and Mac
       description: macOS version and chip.
-      placeholder: "macOS 26.1 on M4"
+      placeholder: "macOS 27.3 on M4"
     validations:
       required: true
 

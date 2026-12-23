@@ -9,7 +9,7 @@
 
 **Real mechanical keyboard sounds for every key you press, placed in 3D where each key sits on your keyboard.**
 
-Switchtone is a free, native menu bar app for anyone who wants the sound of a mechanical keyboard on a Mac. It plays a recorded press when a key goes down and a release when it comes back up, in every app. It has no network access, no analytics and no Dock icon.
+Switchtone is a free, native menu bar app for anyone who wants the sound of a mechanical keyboard on a Mac. It plays a recorded press when a key goes down and a release when it comes back up, in every app. It has no network access and no analytics.
 
 [Website](https://gabrimatic.github.io/switchtone/) · [Download](https://github.com/gabrimatic/switchtone/releases/latest) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
@@ -31,13 +31,13 @@ Or download `Switchtone-<version>.dmg` (or the `.zip`) from [Releases](https://g
 
 ### First Open
 
-Switchtone is free and open source. Release builds are signed ad hoc, not notarized, so macOS blocks the first open of a copy you downloaded in a browser. `install.sh` does not hit this.
+Switchtone is free and open source. Releases are signed with the project's own certificate, not notarized by Apple, so macOS blocks the first open of a copy you downloaded in a browser. `install.sh` does not hit this.
 
 1. Open Switchtone. macOS says it cannot verify the app. Choose **Done**.
 2. Open **System Settings > Privacy & Security** and scroll to **Security**.
 3. Next to the note that Switchtone was blocked, click **Open Anyway** and confirm.
 
-You do this once per download. Because the signature is ad hoc, macOS can treat a new version as a new app: if a permission stops working after an update, switch Switchtone off and on in that list.
+You do this once per download. Every release from 1.1.0 on carries the same signature, so macOS knows an update as the same app and keeps its permission. Coming from 1.0.0, allow Switchtone once more: Settings > Permissions shows how.
 
 ## What It Does
 
@@ -58,30 +58,31 @@ Every key rings on its own from its own place, and the sounds overlap the way th
   - A key released with no press heard stays silent.
 - **A tick under your fingers.** Each press gives a tap on the Force Touch trackpad, ahead of the sound. Settings > Sounds > Trackpad tick, on by default.
 - **Fast.** About 3 ms from the key event to the sound leaving Switchtone, measured on an M5 MacBook Pro. The output adds its own delay after that: see [Limits](#limits).
-- **Quiet at rest.** After a minute without a key the audio output pauses, so the Mac can sleep and Switchtone sits at about 0% CPU. While the output runs it costs about 1 to 2% of one core. Waking the Mac, unlocking it or pressing any key starts it again, and so does a left click within two minutes of the last key, outside Low Power Mode. At volume 0, or while Switchtone is off, muted by a Focus or not allowed, the output stays off. Memory is about 25 MB on the speakers with the output running.
-- **The panel** (click the menu bar symbol):
-  - On/off switch, also **Control-Option-Command-K** from any app, or Option-click the menu bar symbol.
-  - Profile cards that play a short phrase when you hover over them.
+- **Every key.** The top row sounds too while it controls the Mac: brightness, Mission Control, Spotlight, Dictation, Do Not Disturb, keyboard light, playback and volume, each from its own cap.
+- **Quiet when it should be.**
+  - **Mute when typing passwords** (on by default) skips every sound while macOS secure keyboard entry is on: a focused password field, Terminal's Secure Keyboard Entry and the like. macOS already hides keystrokes from all apps while it is on; this setting also keeps the modifier keys silent.
+  - **Mute while the microphone is on** (off by default) keeps your typing out of calls and recordings, whichever app they are in, and comes back when the microphone is free. Switchtone sees only that a microphone is in use. It never opens one.
+  - A **Focus filter** mutes the sounds while a Focus you choose is on.
+- **It says why it is silent.** No permission, no sound output, a Focus, the microphone, a muted Mac, or another app that hides the keys: the panel and Settings name the one thing in the way, and what to do about it.
+- **Quiet at rest.** After a minute without a key the audio output pauses, so the Mac can sleep and Switchtone sits at about 0% CPU. While the output runs it costs about 1 to 2% of one core. Unlocking the Mac or pressing any key starts it again, and so does a left click within two minutes of the last key, outside Low Power Mode. At volume 0, or while Switchtone is off, paused or not allowed, the output stays off. Memory is about 25 MB on the speakers with the output running.
+- **The panel** (click the menu bar icon):
+  - On/off switch, also **Control-Option-Command-K** from any app, or Option-click the icon.
+  - Switch cards that play a short phrase when the pointer rests on them.
   - Volume, 3D sound with the current output, and Follow head movement on headphones.
-  - Mute when typing passwords, Launch at login, a Settings button, Quit.
-- **Mute when typing passwords** (on by default) skips every sound while macOS secure keyboard entry is on: a focused password field, Terminal's Secure Keyboard Entry and the like. macOS already hides keystrokes from all apps while it is on; this setting also keeps the modifier keys silent.
-- **The menu bar icon is optional.** Settings > General > Show menu bar icon (on by default) takes it out of the bar when the bar is full, for example next to the notch. System Settings > Menu Bar can hide it too. Everything stays in Settings.
-- **Windows.**
-  - The welcome window shows on the first launch: what Switchtone does, the one permission it needs, Launch at login and Done. Done, Esc and the close button end it the same way, and it never returns on its own.
-  - Settings has General, Sounds, Permissions and About panes. General holds the on/off switch, Launch at login and Show menu bar icon. Permissions shows the live status and a row to show the welcome window again. About has a Using Switchtone section.
-  - The About window shows the version and the copyright.
-  - While a Switchtone window is in front, the standard menus show: Switchtone, Edit, Window and Help. **Switchtone Help** opens Settings > About. There is no Dock icon in any state.
-  - Opening Switchtone again from Finder or Spotlight shows the welcome window until it is finished, and Settings after that, so everything stays reachable when the menu bar symbol is hidden. Only one Switchtone runs at a time.
+  - Keys: 1, 2 and 3 choose the switch, up and down change the volume, Space turns the sounds on or off, Esc closes.
+- **Settings.** Sounds has a drawn keyboard you can play: click a key and hear it from its place. Below it are the switches, the volume, 3D sound and the trackpad tick. General has both mute settings, the shortcut, Launch at login and Show menu bar icon. Permissions shows the live state.
+- **The menu bar icon is optional.** Turn it off in Settings > General when the bar is full, for example next to the notch, and open Switchtone again from Finder or Spotlight to reach Settings.
+- **Behaves like a Mac app.** While Settings or another Switchtone window is open, Switchtone has a Dock icon, a menu bar and a place in Command-Tab. Close the window and it goes back to the menu bar.
 - **Shortcuts and Siri:** Toggle Switchtone Sounds, Turn Switchtone Sounds Off ("Mute Switchtone"), Turn Switchtone Sounds On ("Unmute Switchtone"), Set Switchtone Switches, Set Switchtone Volume.
-- **Focus filter:** System Settings > Focus > (a Focus) > Focus Filters > Switchtone mutes the sounds while that Focus is on.
+- **Focus filter:** System Settings > Focus > (a Focus) > Focus Filters > Switchtone.
 - **Control Center:** add the Switchtone switch to Control Center or the menu bar. It shows whether the sounds are on and turns them on or off.
 
 <p align="center">
-  <img src="assets/panel.png" width="420" alt="Switchtone's panel: the Linear, Tactile and Clicky switch cards with Tactile selected, the volume slider, and the 3D sound, Mute when typing passwords and Launch at login switches">
+  <img src="assets/panel.png" width="420" alt="Switchtone's panel: the Linear, Tactile and Clicky switch cards with Tactile selected, the volume slider and the 3D sound switch">
 </p>
 
 <p align="center">
-  <img src="assets/settings-sounds.png" width="420" alt="Switchtone's Settings window on the Sounds pane: three switch cards with Tactile selected, volume at 60 percent, 3D sound on and Trackpad tick on">
+  <img src="assets/settings-sounds.png" width="420" alt="Switchtone's Settings window on the Sounds pane: a drawn keyboard with one key down and its sound rising, and three switch cards with Tactile selected">
 </p>
 
 ## Requirements
@@ -93,18 +94,20 @@ Every key rings on its own from its own place, and the sounds overlap the way th
 
 ## Permissions
 
-Switchtone needs one permission, **Input Monitoring**, to hear key presses. It reads only which key went down or up, to pick the sound and its place. The tap also receives left clicks, used only as a signal that you are about to type, so the output can start ahead of the first key; where you click and what you click is never read. Scrolls and the pointer's movement are not received.
+Switchtone needs one permission, **Input Monitoring**, to hear key presses. It learns only which key went down or up, to pick the sound and its place. The tap also receives left clicks, used only as a signal that you are about to type, so the output can start ahead of the first key; where you click and what you click is never read. Scrolls and the pointer's movement are not received.
 
-1. The welcome window shows the permission with an **Allow…** button. It asks through the macOS prompt, so macOS adds Switchtone to the list itself and you never press "+". The row reads **Allowed** the moment you allow it, with no relaunch.
-2. If you said no, the same button becomes **Open System Settings** and goes to **Privacy & Security > Input Monitoring**, where you turn on **Switchtone**. Settings > Permissions shows the same row at any time.
+The welcome window asks for it with an **Allow…** button, and Settings > Permissions shows it at any time:
 
-Until it is allowed, the menu bar symbol shows an exclamation mark and a notice in the panel opens that same pane. Switchtone notices the grant within about a second while System Settings is in front, and starts playing with no relaunch.
+1. macOS asks whether Switchtone may monitor your keyboard. Choose **Open System Settings**. When macOS shows no question, Switchtone opens the list itself.
+2. Turn on **Switchtone** in the list. If it is not there, add it with **+**.
 
-If the list shows Switchtone but it hears no keys, macOS holds that switch for a different signature: switch it off and on there. When keys are typed and none arrive, Switchtone relaunches itself once. If it still hears nothing, the panel asks for that off-and-on, and Switchtone relaunches again when you come back from System Settings.
+Switchtone's window stays beside System Settings, says what to press, and shows a check mark the moment it is done. The sounds start without a restart. Until then the menu bar icon shows an exclamation mark, and the panel has the same button.
 
-If you hear nothing, check Settings > Permissions first, then the panel's state line: **Off**, **Not listening** (no permission), **Paused** (a Focus is muting it), **No sound** (no output device) and **Muted** (volume 0) each say why.
+If macOS allows Switchtone and still sends it no keys, the permission belongs to an older copy. Switchtone restarts itself once, which usually cures it. When it does not, the panel says **Allow Switchtone once more**, and its button clears the old entry and asks again.
 
-Switchtone asks for nothing else: no microphone, camera, screen recording, accessibility, location or network. **Launch at login** uses macOS Login Items and starts on. To turn it off, use the switch in the panel or in Settings > General, or System Settings > General > Login Items.
+If you hear nothing, look at the panel's state line first: **Off**, **Needs your permission**, **No sound**, **Paused by Focus**, **Paused by the microphone** and **On, at volume 0** each say why, and a notice under it says what to do. A muted Mac and hidden keys have a notice of their own.
+
+Switchtone asks for nothing else: no microphone, camera, screen recording, Accessibility, location or network. **Launch at login** uses macOS Login Items and starts on. To turn it off, use Settings > General, or System Settings > General > Login Items.
 
 ## Privacy
 
@@ -113,6 +116,7 @@ Everything stays on your Mac.
 | What | Where it goes |
 |------|---------------|
 | Which key went down or up | Read in memory to pick a sound. Never characters, never stored, never logged |
+| Whether a microphone is in use | Read from Core Audio only while **Mute while the microphone is on** is on. No microphone is opened |
 | Left clicks | A signal to warm up the audio output. No position, no target |
 | Sounds | Decoded from files inside the app |
 | Settings | Switchtone's defaults domain, `info.gabrimatic.switchtone` |
@@ -127,8 +131,9 @@ The log carries counters only. Read it with `log stream --predicate 'subsystem =
 - Bluetooth output counts as headphones unless its name marks a speaker (speaker, soundbar, HomePod, TV and the like). Core Audio does not say whether a Bluetooth device is worn.
 - Head tracking needs AirPods or Beats that support it. Elsewhere the keyboard stays fixed in front of you.
 - No custom sound packs or per-app rules.
+- macOS 27.3 runs an app's Shortcuts actions, Focus filter and Control Center control only when the app is signed by a developer team, so in these releases they do not run there yet.
 - **Delay on the built-in speakers.** macOS's own speaker processing holds every sound for 15.6 ms, at every sample rate, plus a 1 ms safety offset. Core Audio reports both and no app can skip them. On a MacBook's speakers a key takes about 20 ms to reach the air, and about 3 ms of that is Switchtone. Under 10 ms needs an output with a shorter path of its own.
-- **The first press after a pause.** It restarts the output, which takes 35 to 70 ms on the built-in speakers. That press still plays if the output is ready within 120 ms, so it arrives up to about 70 ms late. On a slower output, such as some Bluetooth devices, it stays silent. Waking or unlocking the Mac warms the output ahead of the first key.
+- **The first press after a pause.** It restarts the output, which takes 35 to 70 ms on the built-in speakers. That press still plays if the output is ready within 120 ms, so it arrives up to about 70 ms late. On a slower output, such as some Bluetooth devices, it stays silent. Unlocking the Mac warms the output ahead of the first key.
 - **The trackpad tick uses a private framework.** There is no public API for a tick of this size, so Switchtone loads Apple's private `MultitouchSupport` framework at run time (`dlopen`) and calls `MTActuatorCreateFromDeviceID`, `MTActuatorOpen` and `MTActuatorActuate`. It checks that the functions and an actuator are there first. Without them there is no tick, Settings says what it needs, and nothing else changes. A macOS update can take it away at any time. The tick has one fixed strength. A private framework also rules out the Mac App Store, which Switchtone does not use.
 
 Platform choices, measurements and what was left out on purpose are in [docs/PLATFORM.md](docs/PLATFORM.md). What must stay true is in [docs/SPEC.md](docs/SPEC.md).
@@ -147,7 +152,7 @@ cd switchtone
 
 ## Uninstall
 
-Quit Switchtone with the Quit button in the panel, or Command-Q while one of its windows is in front. Delete it from Applications, then remove its settings and its state file:
+Quit Switchtone from its panel, or with Command-Q while one of its windows is in front. Delete it from Applications, then remove its settings and its state file:
 
 ```bash
 defaults delete info.gabrimatic.switchtone
